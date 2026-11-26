@@ -72,6 +72,10 @@ extern "C" int game_mode;
  * "fps 30" holds the game at one picture a frame (front.c) */
 extern "C" int sa3ds_antialias, sa3ds_fps;
 
+/* State binding remains citro3d's; only the fixed array-draw packet is
+ * copied as one block after the first ordinary draw of a framebuffer. */
+extern "C" void C3Di_UpdateContext(void);
+
 namespace {
 
 /* the top screen, as the GPU's framebuffer holds it: 240 wide and 400 tall,
@@ -634,6 +638,32 @@ float cmdbuf_peak;
  * draws, textures bound, combiners, blends, depths */
 uint64_t batch_counts[5];
 
+/* The same register writes as citro3d's C3D_DrawArrays, in the same order
+ * (devkitPro/citro3d, source/drawArrays.c).
+ * The first draw goes through that public function and checks its actual
+ * packet before enabling this path. No framebuffer changes within
+ * draw_batches, so its DrawUsed flag stays set by that first draw.
+ * State and uniform updates still run before every subsequent packet. */
+void draw_triangles(uint32_t *packet, bool &ready, uint32_t first, uint32_t count)
+{
+    packet[6] = count;
+    packet[8] = first;
+    if (!ready) {
+        C3D_DrawArrays(GPU_TRIANGLES, (int)first, (int)count);
+        ready = gpuCmdBufOffset >= 22 &&
+                memcmp(gpuCmdBuf + gpuCmdBufOffset - 22, packet, 22 * sizeof(uint32_t)) == 0;
+        static bool reported = false;
+        if (!reported) {
+            fprintf(stderr, "engine: triangle draw packet %s\n",
+                    ready ? "matched, bulk submission enabled" : "differs, using citro3d");
+            reported = true;
+        }
+        return;
+    }
+    C3Di_UpdateContext();
+    GPUCMD_AddRawCommands(packet, 22);
+}
+
 void draw_batches(Backend &b, const std::vector<Placed> &placed, float separation)
 {
     /* the state the last batch set, so a batch sets only what differs: each
@@ -642,6 +672,20 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
     int placed_world = -1;
     uint32_t bound = UINT32_MAX, sampled = UINT32_MAX, combined = UINT32_MAX;
     uint32_t blended = UINT32_MAX, tested = UINT32_MAX;
+    bool packet_ready = false;
+    uint32_t packet[] = {
+        GPU_TRIANGLES, GPUCMD_HEADER(0, 2, GPUREG_PRIMITIVE_CONFIG),
+        1, GPUCMD_HEADER(0, 15, GPUREG_RESTART_PRIMITIVE),
+        0x80000000, GPUCMD_HEADER(0, 15, GPUREG_INDEXBUFFER_CONFIG),
+        0, GPUCMD_HEADER(0, 15, GPUREG_NUMVERTICES),
+        0, GPUCMD_HEADER(0, 15, GPUREG_VERTEX_OFFSET),
+        1, GPUCMD_HEADER(0, 1, GPUREG_GEOSTAGE_CONFIG2),
+        0, GPUCMD_HEADER(0, 1, GPUREG_START_DRAW_FUNC0),
+        1, GPUCMD_HEADER(0, 15, GPUREG_DRAWARRAYS),
+        1, GPUCMD_HEADER(0, 1, GPUREG_START_DRAW_FUNC0),
+        0, GPUCMD_HEADER(0, 1, GPUREG_GEOSTAGE_CONFIG2),
+        1, GPUCMD_HEADER(0, 15, GPUREG_VTX_FUNC)
+    };
 
     for (const Placed &p : placed) {
         const pc::Batch &batch = *p.batch;
@@ -713,7 +757,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             dropped_batches += (uint32_t)(&placed.back() - &p) + 1;
             return;
         }
-        C3D_DrawArrays(GPU_TRIANGLES, (int)p.first, (int)p.count);
+        draw_triangles(packet, packet_ready, p.first, p.count);
         batch_counts[0]++;
     }
 }

@@ -217,6 +217,14 @@ screen. In play, the HUD, each 2D sprite the game pins to an edge of the
 screen (its rings, lives and time, a boss's gauge, Knuckles' radar), goes to
 the bottom screen at 1.6 times its size, over a blue gradient that stands
 there in every mode; the rest of the 2D, a tally's or a menu's, stays on top.
+
+Triangle submission keeps citro3d's state and uniform updates, then copies
+its fixed array-draw command packet in one block instead of making eleven
+small command writes. The first draw of each framebuffer uses
+`C3D_DrawArrays` and verifies the packet against the installed library; a
+mismatch keeps that draw list on the ordinary path. This uses citro3d's
+exported internal `C3Di_UpdateContext` entry point. Draw order, vertex data,
+textures, depth and blending remain under the same rules.
 The top screen is supersampled 2x1 for antialiasing. Where the last frames
 show a split one fits, the game's 30 frames a second each split into two
 pictures, 60 a second with the logic still at 30.
