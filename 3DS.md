@@ -253,10 +253,21 @@ went, by part, and a watchdog logs where each thread stands if the vsyncs stop.
 A `.3dsx` or a CIA loads its image at `0x00100000` whatever its ELF says, and
 a homebrew linked elsewhere runs there all the same. Past the image, the
 application's heap region, from `0x08000000`, takes an allocation at a fixed
-address: `svcControlMemory(MEMOP_ALLOC)` at `0x0c000000` gives the game its
-RAM there on a console and in Azahar alike, before the heap, which lies below
-it. The linear heap, the GPU's, lies apart from both, and takes the
-application's memory that 48 MB of heap leave: some 22 MB in the 124 MB mode.
+address. The game keeps its logical 16 MiB window at `0x0c000000`, while
+`svcControlMemory(MEMOP_ALLOC)` backs only its first 64 KiB and the range
+from the task heap through the loader's last work area. The native executable
+holds the original main program's code and statics elsewhere, so its old
+address range needs no backing. `overlays.py` derives the upper allocation's
+start from the fixed areas in the memory contract, all program origins and
+`heap_arena`; changes to those placements extend the allocation automatically.
+The boot log reports both ranges. File pointers retain their original values.
+
+The current native build backs 8,589,312 bytes of that window, saving
+8,187,904 bytes compared with mapping all 16 MiB. This reduces the fixed RAM
+requirement; it does not by itself enable Old 3DS or prove a frame rate.
+The ordinary heap remains below it. The linear heap, the GPU's, lies apart
+from both, and takes the application's memory that 48 MB of ordinary heap
+leave.
 
 ## The toolchain
 

@@ -4,9 +4,10 @@
  * (front.c), and runs the game's own main on a stack of its own.
  *
  * the game reaches its RAM by constant address. on the PC the runner maps the
- * console's 16 MB at 0x0c000000; a .3dsx maps nothing, so the linker script
- * reserves the 16 MB at SA_3DS_RAM, and rambase.py moves the game's addresses
- * there. the disc is the SD card's sa3ds/disc/, its files as on the disc, and
+ * console's 16 MB at 0x0c000000. This target allocates the boot page range
+ * and the live heap/loader range within that window, leaving the unused
+ * original executable range unmapped. rambase.py keeps the game's addresses
+ * in the same logical window. the disc is the SD card's sa3ds/disc/, its files as on the disc, and
  * the card's image is sa3ds/card.bin. the log, sa3ds/game.log, holds what the
  * PC's runner writes to stderr */
 #include <errno.h>
@@ -308,16 +309,27 @@ void njSetVSyncFunction(void (*function)(void))
     vsync_function = function;
 }
 
-/* there is no domain to map: the 16 MB __system_allocateHeaps takes at
- * __game_ram are the game's RAM, and the threads' stacks come from the heap. a
- * map the shim asks for must lie in the game's RAM */
-extern char __game_ram[];
+/* The native executable replaces 1ST_READ.BIN's original code and data.
+ * Only the boot structures and the live task heap/loader areas need fixed
+ * RAM. overlays.py derives the upper range from the memory contract and
+ * every program it places in RAM; the linker also includes heap_arena. */
+extern char __game_ram[], __game_ram_low_end[];
+extern char __game_ram_high_start[], __game_ram_end[];
+
+static int ram_contains(uintptr_t from, size_t size, uintptr_t start,
+                        uintptr_t end)
+{
+    return from >= start && from <= end && size <= end - from;
+}
 
 void native_map(void *at, size_t size, const char *what)
 {
-    uintptr_t from = (uintptr_t)at, ram = (uintptr_t)__game_ram;
+    uintptr_t from = (uintptr_t)at;
 
-    if (from < ram || from + size > ram + 0x01000000U) {
+    if (!ram_contains(from, size, (uintptr_t)__game_ram,
+                      (uintptr_t)__game_ram_low_end) &&
+        !ram_contains(from, size, (uintptr_t)__game_ram_high_start,
+                      (uintptr_t)__game_ram_end)) {
         fprintf(stderr, "sa1: can't map %s at %p\n", what, at);
         end_run("stopped", 2);
     }
@@ -503,6 +515,13 @@ int main(int argc, char **argv)
                (unsigned long)romfs,
                (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) >> 20));
     catch_faults();
+    native_log("sa3ds: fixed RAM %lu bytes, %08lx..%08lx and %08lx..%08lx",
+               (unsigned long)((uintptr_t)__game_ram_low_end - (uintptr_t)__game_ram +
+                               (uintptr_t)__game_ram_end - (uintptr_t)__game_ram_high_start),
+               (unsigned long)(uintptr_t)__game_ram,
+               (unsigned long)(uintptr_t)__game_ram_low_end,
+               (unsigned long)(uintptr_t)__game_ram_high_start,
+               (unsigned long)(uintptr_t)__game_ram_end);
     if (short_of_memory) {
         char words[480];
 
@@ -586,11 +605,22 @@ extern u32 __ctru_heap, __ctru_heap_size, __ctru_linear_heap;
 extern char *fake_heap_start, *fake_heap_end;
 void mappableInit(u32 address_min, u32 address_max);
 
-/* the game's RAM: 16 MB at SA_3DS_RAM, 0x0c000000, the Dreamcast's own
- * address. it lies in the heap's region, past the heap, so a fixed
- * allocation takes it, and the pointers the disc's files hold into
- * themselves, as Station Square's messages do, point into it as they stand */
-#define GAME_RAM_BYTES 0x01000000U
+/* Keep owner-file pointers at their original addresses. The two mapped
+ * ranges are page aligned by overlays.py; the rest of the logical 16 MiB
+ * window needs no physical memory. This runs before the ordinary heap. */
+static int allocate_game_ram(u32 start, u32 end, u32 *free)
+{
+    u32 at = 0, size = end - start;
+
+    if (*free < size ||
+        R_FAILED(svcControlMemory(&at, start, 0, size, MEMOP_ALLOC,
+                                  MEMPERM_READ | MEMPERM_WRITE))) {
+        return 0;
+    }
+    memset((void *)start, 0, size);
+    *free -= size;
+    return 1;
+}
 
 void __system_allocateHeaps(void)
 {
@@ -610,12 +640,8 @@ void __system_allocateHeaps(void)
     granted_free = free;
     /* the game's RAM first, at its own address in the heap's region: where
      * it can't be had, main tells the player, and nothing reads it */
-    if (free >= GAME_RAM_BYTES &&
-        R_SUCCEEDED(svcControlMemory(&at, SA_3DS_RAM, 0, GAME_RAM_BYTES, MEMOP_ALLOC,
-                                     MEMPERM_READ | MEMPERM_WRITE))) {
-        memset((void *)SA_3DS_RAM, 0, GAME_RAM_BYTES);
-        free -= GAME_RAM_BYTES;
-    } else {
+    if (!allocate_game_ram((u32)__game_ram, (u32)__game_ram_low_end, &free) ||
+        !allocate_game_ram((u32)__game_ram_high_start, (u32)__game_ram_end, &free)) {
         short_of_memory = 1;
     }
     if (free < __ctru_linear_heap_size + HEAP_NEEDED) {

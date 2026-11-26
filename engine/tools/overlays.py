@@ -92,6 +92,22 @@ def main():
                          f'AT({stored + up(data, 0x10):#x}) {{ *(sa1_bss_{p}) }} : programs')
             stored += up(data, 0x10)
     lines.append('\t. = __sa1_programs_end;')
+    # Boot headers, the overlay library table and the original stack are
+    # below 64 KiB. 1ST_READ.BIN itself is compiled into the native image,
+    # not read into its old executable range. Keep every other fixed owner,
+    # every RAM-resident program, and the native task heap at its address.
+    base = int(ram, 0)
+    low_end = memory.RAM + 0x10000
+    starts = [memory.physical(area.start) for area in contract.areas.values()
+              if memory.physical(area.end) > low_end]
+    starts += [memory.physical(contract.origins[p]) for p in programs
+               if p != '1st_read']
+    high = base + max(0x10000, min(starts) - memory.RAM)
+    lines += [f'\t__game_ram_low_end = {base + 0x10000:#x};',
+              f'\t__game_ram_end = {base + 0x1000000:#x};',
+              f'\t__game_ram_high_start = MAX(__game_ram_low_end, '
+              f'MIN(heap_arena, {high:#x}) & ~0xfff);',
+              '\tASSERT(__game_ram_high_start < __game_ram_end, "game RAM bounds")']
     text = Path(template).read_text().replace('@RAM@', ram)
     if '@PROGRAMS@' not in text:
         sys.exit(f'{template}: no @PROGRAMS@ line')
