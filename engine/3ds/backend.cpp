@@ -62,6 +62,7 @@ extern "C" uint64_t sa3ds_ticks_meshes;
 uint64_t sa3ds_ticks_meshes;
 volatile uint64_t sa3ds_ticks_audio;
 extern "C" int sa3ds_drawing_thread;
+extern "C" int sa3ds_has_core2;
 /* the lock the drawing's thread holds, which a storage call from the game's
  * thread takes too (front.c) */
 extern "C" LightLock sa3ds_engine_lock;
@@ -1475,7 +1476,7 @@ void open_sound(Backend &b)
         (b.audio = threadCreate(audio_main, &b, 32 * 1024, priority - 1, 1, false)) != nullptr) {
         core = 1;
     }
-    if (b.audio == nullptr &&
+    if (b.audio == nullptr && sa3ds_has_core2 &&
         (b.audio = threadCreate(audio_main, &b, 32 * 1024, priority - 1, 2, false)) != nullptr) {
         core = 2;
     }

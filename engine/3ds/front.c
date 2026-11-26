@@ -75,6 +75,8 @@ static volatile int drawing_quit, quit_asked;
  * Square loaded: the sound's mixing, above it on the same core, took nearly
  * all its time. the sound now mixes on the system core beside it) */
 int sa3ds_drawing_thread = -1;
+/* Set before the backend starts audio: an Old 3DS has no core 2. */
+int sa3ds_has_core2;
 /* the top screen's 2x1 supersampling (backend.cpp), which settings.txt's
  * "aa 0" turns off */
 int sa3ds_antialias = 1;
@@ -210,6 +212,9 @@ static void open_drawing(void)
     LightEvent_Signal(&drawn);
     svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
     drawing = threadCreate(drawing_main, NULL, 256 * 1024, priority, 2, false);
+    if (drawing == NULL) {
+        sa3ds_drawing_thread = 0;
+    }
     native_log("sa1: drawing on %s", drawing ? "the third core" : "the game's thread");
 }
 
@@ -329,7 +334,10 @@ static void open_watchdog(void)
     s32 priority = 0x30;
 
     svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
-    watchdog = threadCreate(watchdog_main, NULL, 16 * 1024, priority - 2, 2, true);
+    watchdog = NULL;
+    if (sa3ds_has_core2) {
+        watchdog = threadCreate(watchdog_main, NULL, 16 * 1024, priority - 2, 2, true);
+    }
     if (watchdog == NULL) {
         watchdog = threadCreate(watchdog_main, NULL, 16 * 1024, priority - 2, 1, true);
     }
@@ -385,12 +393,21 @@ void native_play_open(const char *disc, int recorded)
     void *memory = NULL;
     sa_result result = sa_engine_memory(&desc, &bytes);
 
+    bool new_model = false;
+    Result model_result = APT_CheckNew3DS(&new_model);
+
     (void)recorded;
-    /* the drawing's thread is chosen before the engine, whose sound takes the
-     * core the drawing leaves */
-    if (sa3ds_drawing_thread < 0) {
+    /* Choose only cores present on this model, before the backend starts
+     * audio. Do not probe a missing core by trying to create a thread. */
+    sa3ds_has_core2 = R_SUCCEEDED(model_result) && new_model;
+    if (!sa3ds_has_core2) {
+        sa3ds_drawing_thread = 0;
+    } else if (sa3ds_drawing_thread < 0) {
         sa3ds_drawing_thread = !emulated();
     }
+    native_log("sa3ds: core 2 %s, model query %08lx",
+               sa3ds_has_core2 ? "available" : "unavailable",
+               (unsigned long)model_result);
     if (result == SA_OK) {
         memory = memalign(32, bytes);
     }

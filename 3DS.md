@@ -238,7 +238,13 @@ its own into the DSP's buffers: on the system core where the drawing takes the
 third, else on the third. Music and voices stream from the RomFS through a
 32 KB window rather than whole.
 
-On a console the drawing runs on the New 3DS's third core, beside the game's
+Worker placement checks the console model before the backend starts audio.
+Only a New 3DS is asked for its third core; other models, or a failed model
+query, keep drawing on the game thread and try the system core for audio and
+the watchdog. A failed drawing-thread creation also updates the pacing flag
+to reflect that drawing remains on the game thread.
+
+On a New 3DS the drawing runs on the third core, beside the game's
 thread on the first. The log reports every ten seconds where a vsync's time
 went, by part, and a watchdog logs where each thread stands if the vsyncs stop.
 
