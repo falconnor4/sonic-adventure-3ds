@@ -1210,6 +1210,45 @@ void sa3ds_batch_counts(uint64_t out[5])
 /* the scene's points placed anew and taken again since the last call */
 uint64_t reuse_worked, reuse_reused;
 
+/* only screenshot diagnostics call this: never wait for a drawing thread,
+ * or read its scene while it is still building a picture */
+int sa_3ds_snapshot(sa_engine *engine, sa_3ds_snapshot_info *out)
+{
+    if (engine == nullptr || out == nullptr ||
+        LightLock_TryLock(&sa3ds_engine_lock) != 0) {
+        return 0;
+    }
+    Backend &b = backend(*engine);
+
+    if (b.picture != nullptr || b.pictures == 0) {
+        LightLock_Unlock(&sa3ds_engine_lock);
+        return 0;
+    }
+    const sa_picture &picture = b.scene.picture();
+    out->tick = picture.tick;
+    out->step = picture.step;
+    out->pictures = b.pictures;
+    out->vertices = static_cast<uint32_t>(b.scene.vertices().size());
+    out->batches = static_cast<uint32_t>(b.scene.batches().size());
+    memcpy(out->view, b.scene.world_to_view(), sizeof out->view);
+    memcpy(out->project, picture.view.focal, 2 * sizeof(float));
+    memcpy(out->project + 2, picture.view.center, 2 * sizeof(float));
+    uint32_t hash = 2166136261U;
+
+    for (const pc::Vertex &v : b.scene.vertices()) {
+        uint32_t words[sizeof v / sizeof(uint32_t)];
+        static_assert(sizeof v % sizeof(uint32_t) == 0, "vertex words");
+
+        memcpy(words, &v, sizeof v);
+        for (uint32_t word : words) {
+            hash = (hash ^ word) * 16777619U;
+        }
+    }
+    out->vertices_hash = hash;
+    LightLock_Unlock(&sa3ds_engine_lock);
+    return 1;
+}
+
 uint32_t sa3ds_underruns(void)
 {
     uint32_t now = audio_underruns, since = now - audio_underruns_logged;

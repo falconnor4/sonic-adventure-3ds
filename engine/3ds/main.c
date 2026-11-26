@@ -21,6 +21,7 @@
 
 #include "native.h"
 #include "sa_engine.h"
+#include "sa_3ds.h"
 
 #define ROOT "sdmc:/sa3ds"
 #define LOG_PATH ROOT "/game.log"
@@ -150,6 +151,30 @@ static void screenshot(void)
         fwrite(row, 1, sizeof row, out);
     }
     fclose(out);
+    sa_3ds_snapshot_info info;
+
+    if (sa_3ds_snapshot(native_engine, &info)) {
+        snprintf(path, sizeof path, ROOT "/shots/%06lu.txt", native_vsyncs);
+        if ((out = fopen(path, "wb")) != NULL) {
+            uint32_t game = native_fpu_host();
+
+            fprintf(out, "vsync %lu\ntick %lu\nstep %lu\npictures %lu\nvertices %lu\n"
+                         "batches %lu\nvertices_hash %08lx\nview",
+                    native_vsyncs, (unsigned long)info.tick, (unsigned long)info.step,
+                    (unsigned long)info.pictures, (unsigned long)info.vertices,
+                    (unsigned long)info.batches, (unsigned long)info.vertices_hash);
+            for (int i = 0; i < 12; i++) {
+                fprintf(out, " %.9g", (double)info.view[i]);
+            }
+            fprintf(out, "\nproject");
+            for (int i = 0; i < 4; i++) {
+                fprintf(out, " %.9g", (double)info.project[i]);
+            }
+            fprintf(out, "\n");
+            fclose(out);
+            native_fpu_game(game);
+        }
+    }
 }
 
 /* frame.c's waits call it: the front end paces it to the console's 59.94 Hz */

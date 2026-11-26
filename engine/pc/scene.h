@@ -128,6 +128,9 @@ public:
     uint32_t clear_color() const { return picture_.back[0]; }
     uint32_t triangle_count() const { return triangle_count_; }
     bool has_palettes() const { return palettes_ != nullptr; }
+    /* diagnostic identity and camera of the scene that the raster takes */
+    const sa_picture &picture() const { return picture_; }
+    const float *world_to_view() const { return look(); }
 
 private:
     void points_room(uint32_t points, bool intensity = false,

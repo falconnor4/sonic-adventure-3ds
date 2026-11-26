@@ -109,7 +109,7 @@ The SD card holds:
 |---|---|
 | `stage N` and `act N` | begin that act as the opening ends, as the PC's `make play` does (`stage 1` `act 0` is Emerald Coast) |
 | `keys PATH` | play a script of keys, as the PC's `--keys` does |
-| `shots N` or `shots N FROM` | write the top screen to `sa3ds/shots/` every N vsyncs, from vsync FROM if given |
+| `shots N` or `shots N FROM` | write the top screen to `sa3ds/shots/` every N vsyncs, from vsync FROM if given. A `.txt` beside it identifies the available scene tick, step, camera and vertex hash; the BMP remains an asynchronous framebuffer grab |
 | `fps 30` | hold every frame at one picture (by default the game splits a frame into two pictures, 60 a second with its logic at 30, wherever the last frames show a split one fits) |
 | `profile 1` | enable detailed model, capture and GPU timing; off by default because the hot-path clock reads add CPU work. Coarse frame times, memory, load and audio diagnostics stay on |
 | `aa 0` | draw the top screen without its 2x1 supersampling (on by default) |

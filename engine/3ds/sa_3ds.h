@@ -16,6 +16,15 @@ extern "C" {
 #define SA_3DS_RESOURCES 8192U
 #define SA_3DS_EVENTS (SA_3DS_RESOURCES + 64U)
 
+/* the built scene beside a framebuffer snapshot. this identifies the
+ * scene's data, not which asynchronous display transfer a BMP observed */
+typedef struct sa_3ds_snapshot_info {
+    uint32_t tick, step, pictures, vertices, batches, vertices_hash;
+    float view[12], project[4];
+} sa_3ds_snapshot_info;
+/* returns zero while no complete scene can be read without waiting */
+int sa_3ds_snapshot(sa_engine *engine, sa_3ds_snapshot_info *out);
+
 /* nonzero where the backend plays sound, and where it shows 16:9: the top
  * screen's 400 by 240 is wider than 4:3 */
 int sa_3ds_sound(sa_engine *engine);
