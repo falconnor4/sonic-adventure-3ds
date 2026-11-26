@@ -1226,6 +1226,66 @@ static void palettes_among_draws(void)
     CHECK(grayed.words[0] == base && grayed.words[UNLIT] == gray);
 }
 
+/* A change to the next bank must wait until a specular draw needs it.
+ * A change to the current bank must still be recorded before the next draw.
+ * Exercise the transitions within one picture, not just at frame boundaries. */
+static void palette_dependencies(void)
+{
+    enum { NEXT_OFFSET = SA_PALETTE_ENTRIES * 2 + 255, BASE = 254 };
+    static Uint32 kept[sizeof sa1_live_colors / sizeof sa1_live_colors[0]];
+    static NJS_MATERIAL material;
+    static NJS_MESHSET set;
+    static NJS_MODEL model = {points, normals, 4, &set, &material,
+                             1, 1, {0, 0, 0}, 2};
+    const Uint32 *palette_before = sa1_live_palette;
+    const uint8_t *draws_at[4];
+    int draws = 0, between[3] = {0};
+    Uint32 next, base;
+
+    __wrap_frame_wait();
+    read_file();
+    while (record(SA_REC_DRAW, draws)) {
+        draws++;
+    }
+    memcpy(kept, sa1_live_colors, sizeof kept);
+    set = meshsets[0];
+    memset(&material, 0, sizeof material);
+    sa1_live_palette = sa1_live_colors;
+    reset();
+    draw_model(&model);
+    next = sa1_live_colors[NEXT_OFFSET] ^ 0x00123456;
+    sa1_live_colors[NEXT_OFFSET] = next;
+    draw_model(&model);
+    material.specular.color = 0x00010101;
+    draw_model(&model);
+    base = sa1_live_colors[BASE] ^ 0x00654321;
+    sa1_live_colors[BASE] = base;
+    draw_model(&model);
+    memcpy(sa1_live_colors, kept, sizeof kept);
+    sa1_live_palette = palette_before;
+    __wrap_frame_wait();
+    read_file();
+    for (int i = 0; i < 4; i++) {
+        draws_at[i] = record(SA_REC_DRAW, draws + i);
+        CHECK(draws_at[i]);
+    }
+    for (int i = 0; record(SA_CAP_PALETTES, i); i++) {
+        const uint8_t *at = record(SA_CAP_PALETTES, i);
+
+        for (int gap = 0; gap < 3; gap++) {
+            if (at > draws_at[gap] && at < draws_at[gap + 1]) {
+                Uint32 word;
+                size_t index = gap == 1 ? NEXT_OFFSET : BASE;
+
+                between[gap]++;
+                memcpy(&word, at + offsetof(sa_cap_palettes, words) + index * 4, 4);
+                CHECK(word == (gap == 1 ? next : base));
+            }
+        }
+    }
+    CHECK(between[0] == 0 && between[1] == 1 && between[2] == 1);
+}
+
 /* a full draw's shade takes Ninja's lights, recorded ahead of it. each light
  * that is on goes into world space by its own matrix. its type is the word
  * njCreateLight writes past ltcal, where the SH-4 lays attr. a one-sided
@@ -2799,6 +2859,7 @@ int main(int argc, char **argv)
     white_after_unlit();
     palette_versions();
     palettes_among_draws();
+    palette_dependencies();
     full_drawer();
     drawers_out();
     camera_cuts();
