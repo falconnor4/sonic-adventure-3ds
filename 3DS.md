@@ -111,6 +111,7 @@ The SD card holds:
 | `keys PATH` | play a script of keys, as the PC's `--keys` does |
 | `shots N` or `shots N FROM` | write the top screen to `sa3ds/shots/` every N vsyncs, from vsync FROM if given |
 | `fps 30` | hold every frame at one picture (by default the game splits a frame into two pictures, 60 a second with its logic at 30, wherever the last frames show a split one fits) |
+| `profile 1` | enable detailed model, capture and GPU timing; off by default because the hot-path clock reads add CPU work. Coarse frame times, memory, load and audio diagnostics stay on |
 | `aa 0` | draw the top screen without its 2x1 supersampling (on by default) |
 | `thread 1` or `thread 0` | draw on a thread of its own on the New 3DS's third core, or on the game's thread (by default a console draws on the third core, with the sound mixing on the system core, and Azahar, which runs that core slowly, on the game's thread) |
 

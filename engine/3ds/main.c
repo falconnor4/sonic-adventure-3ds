@@ -36,6 +36,7 @@
 
 const char *native_disc = DISC_ROOT;
 int native_target_stage = -1, native_target_act;
+int sa3ds_profile;
 struct sa_engine *native_engine;
 unsigned long native_vsyncs;
 static void (*vsync_function)(void);
@@ -186,7 +187,7 @@ void native_vsync(void)
                    (sa3ds_ticks_give - sa3ds_ticks_render) * ms,
                    sa3ds_ticks_render * ms, sa3ds_ticks_wait * ms,
                    sa3ds_drawing_thread ? " (the drawing on the third core)" : "");
-        {
+        if (sa3ds_profile) {
             /* the GPU's submission by part (backend.cpp) */
             extern uint64_t sa3ds_ticks_begin, sa3ds_ticks_parts[5], sa3ds_ticks_meshes;
             extern uint64_t sa3ds_ticks_capture[4], sa3ds_ticks_model_parts[4];
@@ -445,6 +446,8 @@ static void read_settings(void)
             extern int sa3ds_antialias;
 
             sa3ds_antialias = n != 0;
+        } else if (sscanf(line, "profile %d", &n) == 1) {
+            sa3ds_profile = n != 0;
         } else if (sscanf(line, "thread %d", &n) == 1) {
             extern int sa3ds_drawing_thread;
 
@@ -492,6 +495,7 @@ int main(int argc, char **argv)
         refuse(words);
     }
     read_settings();
+    native_log("sa3ds: detailed timing %s", sa3ds_profile ? "on" : "off");
     /* a CIA that carries the disc in its RomFS reads it there; else the
      * disc lies on the SD card */
     native_disc = ROMFS_DISC;

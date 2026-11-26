@@ -28,7 +28,7 @@ uint64_t sa3ds_ticks_capture[4];
 /* within the models': the state and the matrix, the part, the model's draw,
  * and shape_of */
 uint64_t sa3ds_ticks_model_parts[4];
-#define CAPTURE_TICK() sa3ds_tick()
+#define CAPTURE_TICK() sa3ds_profile_tick()
 #endif
 
 /* what the records read of the game's task, in the host's layout */

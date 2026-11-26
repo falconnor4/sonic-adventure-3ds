@@ -27,6 +27,7 @@
 #include <3ds.h>
 #include <citro3d.h>
 
+#include "load_stats.h"
 #include "pvr.h"
 #include "runtime.h"
 #include "sa_3ds.h"
@@ -767,13 +768,13 @@ void render(Backend &b)
 
     b.scene.uniform(u);
     world_place(b, u.view);
-    uint64_t begin_at = svcGetSystemTick();
+    uint64_t begin_at = sa3ds_profile_tick();
     /* no wait for a vblank: the runner paces the game's frames itself */
     sa3ds_draw_step = 2;
     C3D_FrameBegin(0);
     sa3ds_draw_step = 3;
-    sa3ds_ticks_begin += svcGetSystemTick() - begin_at;
-    uint64_t part_at = svcGetSystemTick();
+    sa3ds_ticks_begin += sa3ds_profile_tick() - begin_at;
+    uint64_t part_at = sa3ds_profile_tick();
     /* the GPU has drawn the last picture, so what it read may go */
     for (uint32_t index : b.dying_textures) {
         C3D_TexDelete(&b.textures[index - 1].tex);
@@ -828,11 +829,11 @@ void render(Backend &b)
     uint32_t drop = sent;
 
     sent = backdrop(b, sent);
-    sa3ds_ticks_parts[1] += svcGetSystemTick() - part_at;
-    part_at = svcGetSystemTick();
+    sa3ds_ticks_parts[1] += sa3ds_profile_tick() - part_at;
+    part_at = sa3ds_profile_tick();
     GSPGPU_FlushDataCache(b.corners, sent * sizeof(Corner));
-    sa3ds_ticks_parts[2] += svcGetSystemTick() - part_at;
-    part_at = svcGetSystemTick();
+    sa3ds_ticks_parts[2] += sa3ds_profile_tick() - part_at;
+    part_at = sa3ds_profile_tick();
 
     /* the 3D slider: at 0 the left eye's picture alone, which the screen
      * shows to both */
@@ -865,10 +866,10 @@ void render(Backend &b)
     draw_batches(b, under, 0.0F);
     sa3ds_draw_step = 6;
     cmdbuf_peak = std::max(cmdbuf_peak, C3D_GetCmdBufUsage());
-    sa3ds_ticks_parts[3] += svcGetSystemTick() - part_at;
-    part_at = svcGetSystemTick();
+    sa3ds_ticks_parts[3] += sa3ds_profile_tick() - part_at;
+    part_at = sa3ds_profile_tick();
     C3D_FrameEnd(0);
-    sa3ds_ticks_parts[4] += svcGetSystemTick() - part_at;
+    sa3ds_ticks_parts[4] += sa3ds_profile_tick() - part_at;
     sa3ds_draw_step = 7;
 }
 
@@ -1757,10 +1758,10 @@ sa_result sa_present_draw(sa_engine *engine, const sa_draw *draws, uint32_t coun
         }
         uint32_t view = take_view(b, d.view);
 
-        uint64_t drawn = svcGetSystemTick();
+        uint64_t drawn = sa3ds_profile_tick();
 
         b.scene.draw(d, mesh, m->materials, textures, *shade, lights, view);
-        sa3ds_ticks_meshes += svcGetSystemTick() - drawn;
+        sa3ds_ticks_meshes += sa3ds_profile_tick() - drawn;
     }
     return SA_OK;
 }
@@ -1820,7 +1821,7 @@ sa_result sa_present_end(sa_engine *engine)
     uint64_t began = svcGetSystemTick();
 
     sa3ds_draw_step = 1;
-    uint64_t ended = svcGetSystemTick();
+    uint64_t ended = sa3ds_profile_tick();
 
     {
         uint64_t worked, reused;
@@ -1830,7 +1831,7 @@ sa_result sa_present_end(sa_engine *engine)
         reuse_reused += reused;
     }
     b.scene.finish();
-    sa3ds_ticks_parts[0] += svcGetSystemTick() - ended;
+    sa3ds_ticks_parts[0] += sa3ds_profile_tick() - ended;
     render(b);
     sa3ds_draw_step = 0;
     sa3ds_ticks_render += svcGetSystemTick() - began;
