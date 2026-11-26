@@ -9,6 +9,8 @@
 #include "basic.h"
 #include "png.h"
 #ifdef SA_3DS
+#include <malloc.h>
+
 #include "load_stats.h"
 #include "texels.h"
 
@@ -952,9 +954,13 @@ sa_pc_client *sa_pc_client_create(sa_engine *engine, const char *const *roots)
 #ifdef SA_3DS
     /* the 3DS reads its SD card too slowly to index the disc as it starts:
      * the build indexes it on the host, into the image's RomFS */
+    struct mallinfo before_index = mallinfo();
     if (!made->pvrs.read_index("romfs:/textures.idx")) {
         made->pvrs.index(made->disc, "SONICADV");
     }
+    made->pvrs.find(1, "", 0);
+    fprintf(stderr, "sa3ds: the texture index took %ld bytes of heap for %u places\n",
+            (long)(mallinfo().uordblks - before_index.uordblks), made->pvrs.count());
     open_gpu_pack(*made);
 #else
     made->pvrs.index(made->disc, "SONICADV");

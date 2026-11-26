@@ -130,6 +130,8 @@ public:
     bool has_palettes() const { return palettes_ != nullptr; }
 
 private:
+    void points_room(uint32_t points, bool intensity = false,
+                     bool normal = false, bool env = false);
     /* a view of the picture's, and what carries a draw under it into the
      * home's space. same is set where the views share a matrix or the home
      * has no inverse. a draw then goes as it is given. else carry is the

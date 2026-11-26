@@ -17,10 +17,27 @@ namespace {
  * pictures hold a few thousand triangles, keeps room for far fewer */
 #ifdef SA_3DS
 constexpr uint32_t MOST_TRIANGLES = 1U << 15;
+/* the room a picture's lists take at first. the scene keeps two pictures'
+ * lists for its reuse, and room for MOST_TRIANGLES in each took 13 MB of an
+ * Old 3DS's 64. a picture that needs more grows them, up to MOST_TRIANGLES:
+ * none is refused for it. the stages' busiest pictures (Azahar, eight stages
+ * in motion) held at most 43269 vertices, Emerald Coast's, and 4994 blend
+ * triangles, Ice Cap's */
+constexpr uint32_t START_VERTICES = 1U << 16;
+constexpr uint32_t START_BLENDS = 1U << 13;
 #else
 constexpr uint32_t MOST_TRIANGLES = 1U << 19;
+constexpr uint32_t START_VERTICES = MOST_TRIANGLES * 3;
+constexpr uint32_t START_BLENDS = MOST_TRIANGLES;
 #endif
 constexpr uint32_t MOST_POINTS = 65536; /* a corner's index is 16 bits */
+/* the per-point work's room at first: a mesh of more points grows it, up to
+ * MOST_POINTS. room for MOST_POINTS from the start took 3.6 MB */
+#ifdef SA_3DS
+constexpr uint32_t START_POINTS = 4096;
+#else
+constexpr uint32_t START_POINTS = MOST_POINTS;
+#endif
 constexpr uint32_t WORDS =
     SA_PALETTES * SA_PALETTE_ENTRIES * 2 + SA_UNLIT_OFFSETS;
 
@@ -184,10 +201,32 @@ bool mesh_view(const void *bytes, uint32_t size, MeshView &view)
     return head.materials >= view.materials;
 }
 
+/* room in the per-point work for a mesh of points points. the optional
+ * lists grow only for meshes that read them: a large palette-lit mesh need
+ * not also reserve normals, intensity and environment coordinates */
+void Scene::points_room(uint32_t points, bool intensity, bool normal, bool env)
+{
+    if (lit_.size() < points) {
+        world_.resize(size_t{points} * 3);
+        base_.resize(points);
+        offset_.resize(points);
+        lit_.resize(points);
+    }
+    if (intensity && intensity_.size() < points) {
+        intensity_.resize(points);
+    }
+    if (normal && normal_.size() < size_t{points} * 3) {
+        normal_.resize(size_t{points} * 3);
+    }
+    if (env && env_.size() < size_t{points} * 2) {
+        env_.resize(size_t{points} * 2);
+    }
+}
+
 void Scene::open(uint32_t blend)
 {
     blend_ = blend;
-    vertices_.reserve(MOST_TRIANGLES * 3);
+    vertices_.reserve(START_VERTICES);
 #ifdef SA_3DS
     batches_.reserve(1U << 13);
 #else
@@ -196,15 +235,9 @@ void Scene::open(uint32_t blend)
     /* a picture takes at most its own view, a home, and one for each of
      * World's lenses_ */
     lenses_.reserve(2 + LENSES);
-    blend_list_.reserve(MOST_TRIANGLES);
-    blend_keys_.reserve(MOST_TRIANGLES);
-    world_.resize(MOST_POINTS * 3);
-    base_.resize(MOST_POINTS);
-    offset_.resize(MOST_POINTS);
-    env_.resize(MOST_POINTS * 2);
-    intensity_.resize(MOST_POINTS);
-    normal_.resize(MOST_POINTS * 3);
-    lit_.resize(MOST_POINTS);
+    blend_list_.reserve(START_BLENDS);
+    blend_keys_.reserve(START_BLENDS);
+    points_room(START_POINTS);
 }
 
 /* words into a 64-bit hash, 4 bytes at a time; bytes past the last whole
@@ -418,9 +451,11 @@ void Scene::begin(const sa_picture &picture)
         runs_.clear();
         placings_.clear();
         keys_.clear();
-        if (vertices_.capacity() < MOST_TRIANGLES * 3) {
-            vertices_.reserve(MOST_TRIANGLES * 3);
-            blend_list_.reserve(MOST_TRIANGLES);
+        if (vertices_.capacity() < START_VERTICES) {
+            vertices_.reserve(START_VERTICES);
+        }
+        if (blend_list_.capacity() < START_BLENDS) {
+            blend_list_.reserve(START_BLENDS);
         }
     }
     picture_ = picture;
@@ -647,6 +682,7 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         placing.points = points;
     }
     worked_points_ += points;
+    points_room(points, want_intensity, want_normal, want_env);
 
     for (uint32_t i = 0; i < points; i++) {
         const float *p = &mesh.points[i * 3];
@@ -659,8 +695,12 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         if (mesh.normals == nullptr) {
             base_[i] = 0xffffffff;
             offset_[i] = 0;
-            intensity_[i] = 1.0F;
-            normal_[i * 3] = normal_[i * 3 + 1] = normal_[i * 3 + 2] = 0.0F;
+            if (want_intensity) {
+                intensity_[i] = 1.0F;
+            }
+            if (want_normal) {
+                normal_[i * 3] = normal_[i * 3 + 1] = normal_[i * 3 + 2] = 0.0F;
+            }
             continue;
         }
         const float *n = &mesh.normals[i * 3];
@@ -688,7 +728,9 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         float wn[3];
         for (int j = 0; j < 3; j++) {
             wn[j] = w[j * 4] * n[0] + w[j * 4 + 1] * n[1] + w[j * 4 + 2] * n[2];
-            normal_[i * 3 + j] = wn[j];
+            if (want_normal) {
+                normal_[i * 3 + j] = wn[j];
+            }
         }
         if (want_env) {
             float vx = v[0] * wn[0] + v[1] * wn[1] + v[2] * wn[2];
@@ -1147,8 +1189,35 @@ void Scene::lines(const sa_triangles &t, const sa_point *points,
     }
 }
 
+#ifdef SA_3DS
+/* the most a picture held, for sizing the scene's lists: vertices before
+ * and after the blend list joins them, blend triangles, batches and
+ * triangles (engine/3ds/main.c's report reads and clears them) */
+extern "C" uint32_t sa3ds_scene_peaks[5];
+uint32_t sa3ds_scene_peaks[5];
+static void peak(uint32_t i, size_t n)
+{
+    if (n > sa3ds_scene_peaks[i]) {
+        sa3ds_scene_peaks[i] = static_cast<uint32_t>(n);
+    }
+}
+#endif
+
 void Scene::finish()
 {
+#ifdef SA_3DS
+    peak(0, vertices_.size());
+    peak(2, blend_list_.size());
+    peak(4, triangle_count_);
+    struct After {
+        Scene &s;
+        ~After()
+        {
+            peak(1, s.vertices_.size());
+            peak(3, s.batches_.size());
+        }
+    } after{*this};
+#endif
     /* the PowerVR's lists in order: opaque, then blend. a host's sort goes
      * from the farthest, and keeps the draws' order in a tie */
     if (blend_ == SA_PC_BLEND_PIXEL) {
