@@ -318,6 +318,16 @@ are unchanged. The focused scene test compares cached and fresh frames while
 forcing buffer growth and changing the view depth; a separate before/after
 comparison matched all four blend modes. The native image build passed.
 
+Newly built translucent meshsets also gather directly into their final sorting
+span, removing temporary corner copies and per-triangle vector appends. Their
+depth calculations and order stay the same. Before/after vertex and batch
+bytes matched across all four sort modes, buffer growth, retained frames and
+131,072 material/alpha cases. The native build passed. In the same Old-model
+Azahar diagnostic spindash sequence, mesh-point work fell from 6.37 to 6.09 ms
+per vsync; seven captured images and the ending state matched exactly. GPU
+command usage stayed at 22% with no dropped geometry. Profiling and identical
+capture writes were enabled, so this is not a stable-FPS or hardware result.
+
 A temporary two-frame trace at tick 1193 found 4678 points reused, 184 missed
 for changed geometry, 2028 for changed pose/light and 526 for other shading
 state. It found no misses explained solely by UV changes, mesh identity or

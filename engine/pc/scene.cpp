@@ -882,7 +882,6 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         state.depth_write = shade.flags & SA_SHADE_NO_DEPTH_WRITE ? 0 : 1;
         state.cull = mat.flags & SA_MAT_CULL ? 1 : 0;
         uint32_t alpha = static_cast<uint32_t>(mat.alpha) << 24;
-        Vertex blended_corners[3];
         bool palette_plain = want_palette && !white &&
                              !(mat.flags & (SA_MAT_CONSTANT | SA_MAT_UNLIT | SA_MAT_ENV));
 
@@ -903,14 +902,18 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         uint32_t run_first = static_cast<uint32_t>(vertices_.size());
         const uint32_t corner_count = head.corners - head.corners % 3;
 
-        /* Opaque corners already have their final order. Make their whole
-         * span once and fill it in place, rather than copy and append each
-         * triangle through a temporary array. Blends still go to the sort. */
-        if (!blended) {
+        /* Make each meshset's whole span before gathering its corners.
+         * Blended corners go directly into the sort's triangle records;
+         * opaque corners already have their final output order. */
+        uint32_t blend_first = static_cast<uint32_t>(blend_list_.size());
+        if (blended) {
+            blend_list_.resize(blend_list_.size() + corner_count / 3);
+        } else {
             vertices_.resize(vertices_.size() + corner_count);
         }
         for (uint32_t c = 0; c + 2 < head.corners; c += 3) {
-            Vertex *tri = blended ? blended_corners : vertices_.data() + run_first + c;
+            Vertex *tri = blended ? blend_list_[blend_first + c / 3].corners
+                                  : vertices_.data() + run_first + c;
 
             if (palette_plain) {
                 if (blended) {
@@ -983,14 +986,13 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                 }
             }
             if (blended) {
-                BlendTriangle t{state,
-                                {tri[0], tri[1], tri[2]},
-                                draw_z,
-                                (view_z(tri[0].at) + view_z(tri[1].at) +
-                                 view_z(tri[2].at)) /
-                                    3.0F,
-                                false};
-                blend_list_.push_back(t);
+                BlendTriangle &t = blend_list_[blend_first + c / 3];
+
+                t.state = state;
+                t.draw_z = draw_z;
+                t.own_z = (view_z(tri[0].at) + view_z(tri[1].at) +
+                           view_z(tri[2].at)) / 3.0F;
+                t.screen = false;
             }
             triangle_count_++;
         }
