@@ -500,6 +500,107 @@ static struct table lists = {.kind = SA_KIND_MATERIAL};
 static struct table materials = {.kind = SA_CAP_MATERIAL};
 static struct table shades = {.kind = SA_REC_SHADE};
 
+/* Only the model pointer, hash and record id are memoized. Geometry stays
+ * in the sink's existing immutable snapshot, borrowed for this call alone. */
+#define MESH_MEMOS 512
+static struct {
+    uint64_t hash;
+    const NJS_MODEL *model;
+    uint32_t id;
+} mesh_memos[MESH_MEMOS];
+static native_mesh_snapshot mesh_snapshot;
+static uint32_t snapshot_checks, snapshot_matches;
+
+void native_capture_mesh_snapshots(native_mesh_snapshot take)
+{
+    mesh_snapshot = take;
+    memset(mesh_memos, 0, sizeof mesh_memos);
+    snapshot_checks = snapshot_matches = 0;
+}
+
+static uint32_t mesh_memo_slot(const NJS_MODEL *model)
+{
+    return ((uint32_t)((uintptr_t)model / 4) * 2654435761U) >> 23;
+}
+
+static int words_same(const void *a, const void *b, size_t words);
+
+/* Read no byte outside the retained record. Source polygons may only be
+ * halfword-aligned; use the block comparison only for aligned spans. */
+static int mesh_span_same(const uint8_t *record, uint32_t bytes, uint32_t ref,
+                           const void *source, uint32_t count)
+{
+    uint32_t at = ref - SA_CAP_INLINE_BASE;
+
+    if (ref < SA_CAP_INLINE_BASE || at > bytes || count > bytes - at) {
+        return 0;
+    }
+    const uint8_t *saved = record + at;
+
+    if ((((uintptr_t)source | (uintptr_t)saved) & 3) == 0 && count % 4 == 0) {
+        return words_same(source, saved, count / 4);
+    }
+    return memcmp(source, saved, count) == 0;
+}
+
+static uint32_t mesh_word(const uint8_t *at)
+{
+    uint32_t word;
+
+    memcpy(&word, at, sizeof word);
+    return word;
+}
+
+/* Equality covers every input of model_hash, including mutable strip counts,
+ * UVs and normals. A missing or changed snapshot takes the ordinary hash path. */
+static int model_snapshot_same(const NJS_MODEL *model, struct set_size *sizes,
+                                const uint8_t *record, uint32_t bytes)
+{
+    uint32_t points = (uint32_t)model->nbPoint;
+
+    if (!record || bytes < 40 || bytes > MESH_ROOM ||
+        points != mesh_word(record + 8) || points > bytes / 12 ||
+        memcmp(&model->nbMeshset, record + 20, 2) != 0 ||
+        memcmp(&model->nbMat, record + 22, 2) != 0 ||
+        memcmp(&model->center, record + 24, 16) != 0 ||
+        !mesh_span_same(record, bytes, mesh_word(record), model->points, 12 * points)) {
+        return 0;
+    }
+    uint32_t normals = mesh_word(record + 4);
+
+    if ((model->normals != NULL) != (normals != 0) ||
+        (normals && !mesh_span_same(record, bytes, normals, model->normals, 12 * points))) {
+        return 0;
+    }
+    uint32_t sets = mesh_word(record + 12) - SA_CAP_INLINE_BASE;
+
+    if (sets > bytes || model->nbMeshset > (bytes - sets) / 24) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < model->nbMeshset; i++) {
+        const NJS_MESHSET *set = &model->meshsets[i];
+        const uint8_t *saved = record + sets + 24 * i;
+
+        if (memcmp(set, saved, 4) != 0) {
+            return 0;
+        }
+        set_size(set, &sizes[i]);
+        if (sizes[i].halves > bytes / 2 ||
+            !mesh_span_same(record, bytes, mesh_word(saved + 4),
+                            set->meshes, 2 * sizes[i].halves)) {
+            return 0;
+        }
+        uint32_t uv = mesh_word(saved + 20);
+
+        if ((set->vertuv != NULL) != (uv != 0) ||
+            (uv && (sizes[i].corners > bytes / 4 ||
+                    !mesh_span_same(record, bytes, uv, set->vertuv, 4 * sizes[i].corners)))) {
+            return 0;
+        }
+    }
+    return model_bytes(model, sizes, NULL) == bytes;
+}
+
 /* model's mesh, or SA_CAP_NONE for a model too large for one record. such a
  * model is counted, and takes no name. a name with no record would leave its
  * later draws naming a mesh no reader has */
@@ -516,7 +617,25 @@ static uint32_t mesh_of(const NJS_MODEL *model)
 #ifdef SA_3DS
     uint64_t hashing = CAPTURE_TICK();
 #endif
-    hash = model_hash(model, sizes);
+    uint32_t memo = 0;
+    uint32_t snapshot_bytes = 0;
+    const uint8_t *snapshot = NULL;
+
+    if (mesh_snapshot) {
+        memo = mesh_memo_slot(model);
+        if (mesh_memos[memo].model == model) {
+            snapshot = mesh_snapshot(mesh_memos[memo].id, &snapshot_bytes);
+        }
+    }
+    if (snapshot) {
+        snapshot_checks++;
+    }
+    if (snapshot && model_snapshot_same(model, sizes, snapshot, snapshot_bytes)) {
+        hash = mesh_memos[memo].hash;
+        snapshot_matches++;
+    } else {
+        hash = model_hash(model, sizes);
+    }
 #ifdef SA_3DS
     sa3ds_ticks_capture[1] += CAPTURE_TICK() - hashing;
 #endif
@@ -529,6 +648,11 @@ static uint32_t mesh_of(const NJS_MODEL *model)
 
         emit(SA_CAP_MESH, &mesh, sizeof mesh, mesh_bytes,
              (uint32_t)model_bytes(model, sizes, mesh_bytes));
+    }
+    if (mesh_snapshot) {
+        mesh_memos[memo].model = model;
+        mesh_memos[memo].hash = hash;
+        mesh_memos[memo].id = id;
     }
     return id;
 }
@@ -936,6 +1060,75 @@ static void to_world(float world[12])
         world[4 * j + 3] =
             (float)dot3(t[0], t[1], t[2], row[0], row[1], row[2]);
     }
+}
+
+/* a word that may name another type's, as the layer's Uint32 colors are */
+typedef uint32_t __attribute__((may_alias)) any_word;
+
+/* memcmp's equality for aligned spans, eight words a turn. On ARM11 each
+ * side's eight words come in two block loads. */
+static int words_same(const void *a_words, const void *b_words, size_t count)
+{
+    const any_word *a = a_words;
+    const any_word *b = b_words;
+    size_t i = 0;
+
+#if defined(__arm__) && !defined(__thumb__)
+    if (count >= 8) {
+        size_t blocks = count / 8;
+        uint32_t differ;
+
+        __asm__ volatile(
+            "1:\n\t"
+            "ldmia %[a]!, {r4, r5, r6, r7}\n\t"
+            "ldmia %[b]!, {r8, r9, r10, r12}\n\t"
+            "eor r4, r4, r8\n\t"
+            "eor r5, r5, r9\n\t"
+            "orr r4, r4, r5\n\t"
+            "eor r6, r6, r10\n\t"
+            "orr r4, r4, r6\n\t"
+            "eor r7, r7, r12\n\t"
+            "orr %[d], r4, r7\n\t"
+            "ldmia %[a]!, {r4, r5, r6, r7}\n\t"
+            "ldmia %[b]!, {r8, r9, r10, r12}\n\t"
+            "eor r4, r4, r8\n\t"
+            "eor r5, r5, r9\n\t"
+            "orr r4, r4, r5\n\t"
+            "eor r6, r6, r10\n\t"
+            "orr r4, r4, r6\n\t"
+            "eor r7, r7, r12\n\t"
+            "orr r4, r4, r7\n\t"
+            "orrs %[d], %[d], r4\n\t"
+            "bne 2f\n\t"
+            "subs %[n], %[n], #1\n\t"
+            "bne 1b\n"
+            "2:\n\t"
+            : [a] "+r"(a), [b] "+r"(b), [n] "+r"(blocks), [d] "=&r"(differ)
+            :
+            : "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r12", "cc",
+              "memory");
+        if (differ != 0) {
+            return 0;
+        }
+        count &= 7;
+    }
+#endif
+    for (; i + 8 <= count; i += 8) {
+        uint32_t d = (a[i] ^ b[i]) | (a[i + 1] ^ b[i + 1]) |
+                     (a[i + 2] ^ b[i + 2]) | (a[i + 3] ^ b[i + 3]) |
+                     (a[i + 4] ^ b[i + 4]) | (a[i + 5] ^ b[i + 5]) |
+                     (a[i + 6] ^ b[i + 6]) | (a[i + 7] ^ b[i + 7]);
+
+        if (d != 0) {
+            return 0;
+        }
+    }
+    for (; i < count; i++) {
+        if (a[i] != b[i]) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* the palettes as they stand, for the picture about to open or the draw about
@@ -2875,6 +3068,10 @@ void sa1_names_report(void)
     }
     fprintf(stderr, "sa1: the adapter's palettes: %d versions given\n",
             palettes_id + 1);
+    if (mesh_snapshot) {
+        fprintf(stderr, "sa1: mesh snapshots matched %u of %u borrowed\n",
+                snapshot_matches, snapshot_checks);
+    }
     fprintf(stderr,
             "sa1: the adapter's tasks took at most %u slots of %u, and a "
             "picture's records at most %zu bytes\n",

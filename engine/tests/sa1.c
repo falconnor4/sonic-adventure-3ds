@@ -2911,11 +2911,56 @@ static void visible_capture(void)
     native_capture_visible_only(0);
 }
 
+/* Optional replay of retained mesh snapshots from the already-flushed prefix
+ * of this fixture's capture. Off/on runs must write exactly the same file. */
+static uint32_t retained_borrowed;
+
+static const uint8_t *retained_mesh(uint32_t mesh, uint32_t *bytes)
+{
+    static uint32_t *offsets;
+    static size_t slots, indexed;
+
+    *bytes = 0;
+    while (indexed + sizeof(sa_record_head) <= file_size) {
+        sa_record_head head;
+
+        memcpy(&head, file + indexed, sizeof head);
+        CHECK(head.size >= sizeof head && head.size <= file_size - indexed);
+        if (head.kind == SA_CAP_MESH) {
+            sa_cap_mesh m;
+
+            memcpy(&m, file + indexed, sizeof m);
+            if (m.mesh >= slots) {
+                size_t more = ((size_t)m.mesh + 1) * 2;
+
+                offsets = realloc(offsets, more * sizeof *offsets);
+                CHECK(offsets != NULL);
+                memset(offsets + slots, 0, (more - slots) * sizeof *offsets);
+                slots = more;
+            }
+            offsets[m.mesh] = (uint32_t)indexed;
+        }
+        indexed += head.size;
+    }
+    if (mesh >= slots || offsets[mesh] == 0) {
+        return NULL;
+    }
+    sa_record_head head;
+
+    memcpy(&head, file + offsets[mesh], sizeof head);
+    *bytes = head.size - sizeof(sa_cap_mesh);
+    retained_borrowed++;
+    return file + offsets[mesh] + sizeof(sa_cap_mesh);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
     path = argv[1];
     setup();
+    if (getenv("SA1_TEST_MESH_SNAPSHOTS")) {
+        native_capture_mesh_snapshots(retained_mesh);
+    }
     statics_found();
     native_capture_open(path);
     __wrap_frame_wait();
@@ -2953,5 +2998,8 @@ int main(int argc, char **argv)
     readout_band();
     names_at_the_bound();
     visible_capture();
+    if (getenv("SA1_TEST_MESH_SNAPSHOTS")) {
+        CHECK(retained_borrowed != 0);
+    }
     return 0;
 }

@@ -980,6 +980,26 @@ sa_result sa_pc_client_record(sa_pc_client *client, const void *record)
         static_cast<const uint8_t *>(record), head.size);
 }
 
+const uint8_t *sa_pc_client_mesh_bytes(sa_pc_client *client, uint32_t mesh,
+                                      uint32_t *bytes)
+{
+    if (bytes == nullptr) {
+        return nullptr;
+    }
+    *bytes = 0;
+    if (client == nullptr) {
+        return nullptr;
+    }
+    const auto &meshes = reinterpret_cast<pc::Client *>(client)->names.meshes;
+    auto found = meshes.find(mesh);
+
+    if (found == meshes.end() || found->second.bytes.empty()) {
+        return nullptr;
+    }
+    *bytes = static_cast<uint32_t>(found->second.bytes.size());
+    return found->second.bytes.data();
+}
+
 void sa_pc_client_report(sa_pc_client *client)
 {
     reinterpret_cast<pc::Client *>(client)->report();

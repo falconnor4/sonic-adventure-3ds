@@ -1341,6 +1341,27 @@ int adapter_capture(const char *path)
         sa_result result = sa_pc_client_record(client, body);
 
         CHECK(result == SA_OK || result == SA_PC_ENDED);
+        if (head.kind == SA_CAP_MESH) {
+            sa_cap_mesh mesh;
+            uint32_t borrowed_bytes = 0;
+
+            memcpy(&mesh, body, sizeof mesh);
+            const uint8_t *borrowed = sa_pc_client_mesh_bytes(client, mesh.mesh, &borrowed_bytes);
+
+            CHECK(borrowed != nullptr && borrowed_bytes == head.size - sizeof mesh);
+            CHECK(memcmp(borrowed, body + sizeof mesh, borrowed_bytes) == 0);
+        }
+        if (head.kind == SA_CAP_FREE) {
+            sa_cap_life life;
+
+            memcpy(&life, body, sizeof life);
+            if (life.kind == SA_KIND_MESH) {
+                uint32_t borrowed_bytes = 1;
+
+                CHECK(sa_pc_client_mesh_bytes(client, life.id, &borrowed_bytes) == nullptr);
+                CHECK(borrowed_bytes == 0);
+            }
+        }
         if (head.kind == SA_CAP_LOAD) {
             sa_cap_life life;
 

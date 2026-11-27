@@ -226,6 +226,14 @@ remains the default for PC clients and interpolated worlds, which may need
 hidden objects. The regression compares visible records after hidden calls
 byte for byte and checks an all-hidden picture.
 
+When capture and the client share a thread, capture can borrow the client's
+retained inline mesh record for an exact comparison before rehashing it.
+Points, normals, meshset headers, polygon words, UVs, counts, center and radius
+must match; missing or changed snapshots use the original hash path. Only
+512 model/hash/id entries are added (8 KiB on ARM), with no second geometry
+copy. Setting the callback clears them, and threaded drawing leaves it off.
+The adapter fixture writes identical capture files with snapshots on and off.
+
 The adapter tracks occupied resource slots in a bitmap, so aging reads only
 live entries instead of all table keys. It keeps ascending slot order and
 the same retention rules, including scene-held resources. The bitmaps cost

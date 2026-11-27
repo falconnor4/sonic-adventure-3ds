@@ -379,6 +379,11 @@ static int rumble(uint32_t strength, uint32_t ms, uint32_t fade_ms)
     return 0;
 }
 
+static const uint8_t *mesh_snapshot(uint32_t mesh, uint32_t *bytes)
+{
+    return sa_pc_client_mesh_bytes(client, mesh, bytes);
+}
+
 void native_play_open(const char *disc, int recorded)
 {
     sa_engine_desc desc = {.abi = SA_ENGINE_ABI_VERSION,
@@ -437,6 +442,9 @@ void native_play_open(const char *disc, int recorded)
     /* The 3DS backend renders this picture directly and skips SA_DRAW_OUT;
      * it has no interpolated world that could need a hidden model. */
     native_capture_visible_only(1);
+    /* A separate drawing thread may mutate the client during capture.
+     * Borrow snapshots only when this thread owns both capture and client. */
+    native_capture_mesh_snapshots(drawing ? NULL : mesh_snapshot);
     native_picture_sink = give_picture;
     native_pace = wait_vsync;
     /* a script of keys gives the pad in place of the buttons */

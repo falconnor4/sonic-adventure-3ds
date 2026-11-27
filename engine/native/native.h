@@ -172,6 +172,11 @@ void native_capture_open(const char *path);
  * picture. Such a sink must not interpolate hidden objects into later pictures.
  * Full capture is the default; picture boundaries and later draw names stay. */
 void native_capture_visible_only(int on);
+/* A synchronous sink may lend retained mesh records until the next sink call.
+ * No client mutation may run during the loan. Setting this clears the memo of
+ * model pointers, including when the same callback starts another client. */
+typedef const uint8_t *(*native_mesh_snapshot)(uint32_t mesh, uint32_t *bytes);
+void native_capture_mesh_snapshots(native_mesh_snapshot take);
 /* the head of the game's record of a pad, Shinobi's PDS_PERIPHERAL */
 struct native_pad {
     uint32_t id, support, on, off, press, release;

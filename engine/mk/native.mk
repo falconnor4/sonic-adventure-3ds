@@ -697,6 +697,8 @@ build/engine/tests/sa1: $(NATIVE_SA1_TEST_OBJ) $(NATIVE_SA1_TEST_MATH)
 engine-test: engine-sa1
 engine-sa1: build/engine/tests/sa1 build/engine/tests/pictures
 	$(Q)$< build/engine/tests/sa1.capture
+	$(Q)SA1_TEST_MESH_SNAPSHOTS=1 $< build/engine/tests/sa1-snapshots.capture
+	$(Q)cmp build/engine/tests/sa1.capture build/engine/tests/sa1-snapshots.capture
 	$(Q)build/engine/tests/pictures build/engine/tests/sa1.capture
 	$(Q)python3 engine/tests/boundary.py
 	@$(call status,sa1,the adapter's contracts$(comma) its capture through a client$(comma) and what a backend may read)
