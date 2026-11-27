@@ -725,3 +725,12 @@ engine-test-pads: build/engine/tests/pad-script
 	$(Q)$<
 engine-test: engine-test-pads
 .PHONY: engine-test-pads
+
+# Task timing uses a fake clock: no owner data or 3DS SDK is needed.
+build/engine/tests/task-profile: engine/tests/task_profile.c engine/3ds/task_profile.c engine/3ds/task_profile.h engine/3ds/load_stats.h $(ENGINE_CC)
+	$(Q)mkdir -p $(@D)
+	$(Q)$(CC) $(ENGINE_CFLAGS) -o $@ $<
+engine-test-task-profile: build/engine/tests/task-profile
+	$(Q)$<
+engine-test: engine-test-task-profile
+.PHONY: engine-test-task-profile

@@ -112,6 +112,7 @@ The SD card holds:
 | `shots N` or `shots N FROM` | write the top screen to `sa3ds/shots/` every N vsyncs, from vsync FROM if given. A `.txt` beside it identifies the available scene tick, step, camera and vertex hash; the BMP remains an asynchronous framebuffer grab |
 | `fps 30` | hold every frame at one picture (by default the game splits a frame into two pictures, 60 a second with its logic at 30, wherever the last frames show a split one fits) |
 | `profile 1` | enable detailed model, capture and GPU timing; off by default because the hot-path clock reads add CPU work. Coarse frame times, memory, load and audio diagnostics stay on |
+| `taskprofile 1` or `taskprofile 1 FROM UNTIL` | with `profile 1`, attribute callback time in the chosen vsync window (default 600 to 1200); off by default |
 | `route 1` | pause at the key script's end to learn a route through `engine/tools/route3ds.py`; forces 30 FPS and drawing on the game thread; disable for performance replay |
 | `aa 0` | draw the top screen without its 2x1 supersampling (on by default) |
 | `thread 1` or `thread 0` | draw on a thread of its own on the New 3DS's third core, or on the game's thread (by default a console draws on the third core, with the sound mixing on the system core, and Azahar, which runs that core slowly, on the game's thread) |
@@ -184,6 +185,29 @@ EOF and continued press/release behavior (`gmake engine-test-pads`). A short
 stepped/exported prefix reached matching gameplay states with position
 variation below 0.0002 units; this does not establish pixel parity or a level
 clear. Full-route and whole-game acceptance remain open.
+
+## Callback CPU attribution
+
+For one diagnostic run, enable `profile 1` and `taskprofile 1 FROM UNTIL`.
+The window includes FROM and excludes UNTIL; omitting both uses 600 to 1200.
+`sa3ds/task-profile.csv` reports callback addresses, call counts, inclusive and
+exclusive ticks, time outside model/sprite/triangle capture, and the largest
+exclusive call. Exclusive time removes nested callbacks and their profiling
+bookkeeping; outside-capture time also removes that callback's own measured
+capture. The remainder can include animation and drawing preparation, so it
+is not a physics-only measurement. Match addresses to the ELF used for the run,
+for example with `arm-none-eabi-addr2line -f -C -e BUILD.elf ADDRESS`.
+
+The report is written once after UNTIL, deferred until measured callbacks
+finish. A route-learning script should end after UNTIL (1202 for the default
+window), allowing the report before its intentional pause. There is no
+per-callback I/O. Samples spanning a vsync or capture-counter reset are
+discarded; bounded-table and nesting overflows are counted in the CSV.
+Keep this diagnostic off for FPS acceptance. `gmake engine-test-task-profile`
+checks nested timing, capture subtraction, custom windows and disabled paths
+without owner data or the 3DS SDK. A native moving Emerald Coast bridge sample
+produced the callback report with no row/depth overflow or cross-vsync discard;
+this is attribution evidence, not a continuous level-clear or hardware result.
 
 ## What the target does
 

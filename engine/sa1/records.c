@@ -20,6 +20,7 @@
 #include "sa1.h"
 #ifdef SA_3DS
 #include "load_stats.h"
+#include "task_profile.h"
 
 /* the capture's time on the game's thread, by kind, which the 3DS's log
  * reports (engine/3ds/main.c): models, the hashes among them, and sprites
@@ -1438,6 +1439,10 @@ void native_task_step(struct task *task, void (*step)(struct task *task))
     struct task *outer = sa1_step_task;
 
     sa1_step_task = task;
+#ifdef SA_3DS
+    if (sa3ds_task_profile) sa3ds_profile_task_run(task, step, 0);
+    else
+#endif
     present_run(task, step);
     sa1_step_task = outer;
 }
@@ -1452,6 +1457,10 @@ void native_task_draw(struct task *task, void (*draw)(struct task *task))
         (void)serial_of(task);
     }
     sa1_step_task = task;
+#ifdef SA_3DS
+    if (sa3ds_task_profile) sa3ds_profile_task_run(task, draw, 1);
+    else
+#endif
     present_draw(task, draw);
     sa1_step_task = outer;
 }

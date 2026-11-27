@@ -24,6 +24,7 @@
 #include "sa_engine.h"
 #include "sa_3ds.h"
 #include "route.h"
+#include "task_profile.h"
 
 #define ROOT "sdmc:/sa3ds"
 #define LOG_PATH ROOT "/game.log"
@@ -39,7 +40,7 @@
 
 const char *native_disc = DISC_ROOT;
 int native_target_stage = -1, native_target_act;
-int sa3ds_profile;
+int sa3ds_profile, sa3ds_task_profile;
 struct sa_engine *native_engine;
 unsigned long native_vsyncs;
 static void (*vsync_function)(void);
@@ -306,6 +307,9 @@ void native_vsync(void)
                    (unsigned long)sa_3ds_audio_peak);
         sa_3ds_audio_peak = 0;
     }
+    if (sa3ds_task_profile && native_vsyncs >= sa3ds_task_profile_until) {
+        sa3ds_profile_task_report();
+    }
     if (shot_every && native_vsyncs >= shot_from && native_vsyncs % shot_every == 0) {
         sa3ds_screenshot();
     }
@@ -493,6 +497,15 @@ static void read_settings(void)
             sa3ds_antialias = n != 0;
         } else if (sscanf(line, "profile %d", &n) == 1) {
             sa3ds_profile = n != 0;
+        } else if (sscanf(line, "taskprofile %d", &n) == 1) {
+            unsigned long from, until;
+
+            sa3ds_task_profile = n != 0;
+            if (sscanf(line, "taskprofile %*d %lu %lu", &from, &until) == 2 &&
+                from < until && until <= UINT32_MAX) {
+                sa3ds_task_profile_from = from;
+                sa3ds_task_profile_until = until;
+            }
         } else if (sscanf(line, "thread %d", &n) == 1) {
             extern int sa3ds_drawing_thread;
 
