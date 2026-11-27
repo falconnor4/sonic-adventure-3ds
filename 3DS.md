@@ -125,6 +125,35 @@ clock setting of 300% it runs as fast as a New 3DS's 804 MHz, where the game
 holds its 30 frames a second in Emerald Coast. Azahar's HLE DSP plays sound
 with any file at `3ds/dspfirm.cdc`.
 
+## Measured performance and coverage
+
+These measurements use the local experimental Old-model worktree/build
+profile: 64 MiB, 268 MHz (Azahar CPU 100%), `fps 30`, `thread 0`, default
+antialiasing and detailed timing off. Audio output is muted, not removed
+from the workload. The normal release configuration remains New 3DS only.
+No physical Old 3DS result or continuous level clear has been verified.
+
+| Emerald Coast sample | Measured average | Scope |
+|---|---|---|
+| Act 1 early movement | 19.4 FPS | Short scripted section; not the whole act |
+| Act 1 standing before spindash | 19.6 FPS | 90 grounded frame intervals at one location |
+| Act 1 spindash charge | 16.0 FPS | 29 grounded frame intervals; 95th percentile 80.5 ms, worst 80.9 ms |
+| Act 1 rolling after release | 18.1 FPS | 65 grounded frame intervals; position and camera change |
+| Act 2 starting corridor, standing | 30 FPS | Final 600-vsync window; 17,661 vertices and 499 batches in its final picture |
+| Act 1 bridge, orca, loop and exit | Not measured as a route | Required coverage remains open |
+| Act 1 to Act 2 transition | Not verified | Starting Act 2 directly does not test the transition |
+| Act 2 later sections, goal and results | Not verified | Required coverage remains open |
+| Continuous start-to-clear run | Not verified | Required before claiming whole-level performance |
+
+The spindash sample verifies Sonic's actual charge and dash modes and the
+grounded flag. It records timings in RAM and writes them after the window;
+no screenshot is taken inside the measured section. The temporary observation
+hooks are removed from the normal build. The alternating expensive charge
+frames warrant profiling [Sonic's animated trail copies](src/player/sonic.c).
+
+The short movement sample remains useful for comparing individual changes.
+It must not stand in for the full route, transitions, heavy actions or clear.
+
 ## What the target does
 
 ### The game's C
@@ -240,19 +269,13 @@ also gather their points without the per-corner material/shading branches;
 constant tint, white, unlit and environment-mapped cases retain their required
 overrides. No scratch array is added. Before/after vertex and batch bytes
 matched across all four blend modes and material-flag combinations. The
-focused material-color regression and native image build passed. In the same
-Old-mode Emerald Coast sample, scene processing fell from 7.23 to 7.08 ms
-per original tick and total time from 26.10 to 25.94 ms, about 19.3 rendered
-FPS. This is a measured emulator sample, not whole-stage or hardware parity.
+focused material-color regression and native image build passed.
 
 A replay copies each retained blended-triangle span in one vector insertion,
 then refreshes its view depths in place. Its state, corner bytes and ordering
 are unchanged. The focused scene test compares cached and fresh frames while
 forcing buffer growth and changing the view depth; a separate before/after
 comparison matched all four blend modes. The native image build passed.
-In the same Old-mode Emerald Coast sample, scene processing fell from 7.33
-to 7.23 ms per original tick and total time from 26.20 to 26.10 ms (about
-19.2 rendered FPS). This remains a small emulator-sample improvement.
 
 A temporary two-frame trace at tick 1193 found 4678 points reused, 184 missed
 for changed geometry, 2028 for changed pose/light and 526 for other shading
@@ -300,11 +323,7 @@ rather than append a temporary three-corner array for every triangle. Blended
 triangles retain their original sort path. A before/after synthetic comparison
 of mixed meshsets, shading modes, absent normals, incomplete corner groups
 and repeated cached draws produced identical vertex and batch bytes. The
-focused scene and replay checks and the native image build passed. In the
-same Emerald Coast Old-mode Azahar sample (268 MHz, 64 MiB, detailed profiling
-off), scene processing fell from 7.75 to 7.33 ms per original tick and total
-time from 26.68 to 26.26 ms, about 18.7 to 19.0 rendered FPS. This is an
-emulator sample, not a full-route or physical Old 3DS result.
+focused scene and replay checks and the native image build passed.
 
 Triangle submission keeps citro3d's state and uniform updates, then copies
 its fixed array-draw command packet in one block instead of making eleven
@@ -323,10 +342,8 @@ remain in citro3d. The packet follows
 [citro3d 1.7.1's texture binder](https://github.com/devkitPro/citro3d/blob/v1.7.1/source/texture.c)
 and costs 36 bytes per texture slot. An ARM probe matched 4000 prepared and
 fallback cases; its 200,000-bind sample took about 40% fewer ticks. The native
-build and runtime packet check passed. In the same Old-mode Emerald Coast
-sample, submission fell from 5.33 to 5.18 ms per original tick and total time
-from 25.94 to 25.82 ms (about 19.4 rendered FPS), with no dropped geometry.
-These are emulator observations, not physical Old 3DS results.
+build and runtime packet check passed, with no dropped geometry in the
+movement sample.
 
 Inside a batch list, placement and eye changes still flush uniforms through
 citro3d. Batches that change neither can omit its two uniform-table scans,
@@ -349,10 +366,9 @@ and one guarded mantissa shift. Its saturation and NaN rules match the
 retained reference, with no host float arithmetic. `gmake engine-test-ftrc`
 compares 4,022,528 inputs per numeric build across four rounding modes. An
 Old-mode ARM probe matched another 824,576 cases with flush-to-zero on/off;
-its two-million-call sample fell from 66,000,356 to 47,750,356 emulated ticks
-(about 28%). The native image build and Emerald Coast sample passed, but
-whole-frame time remained about 26.2 ms per original tick (19 rendered FPS).
-The conversion benchmark is not a whole-game speedup or hardware result.
+its two-million-call sample took about 28% fewer emulated ticks. The native
+image build and Emerald Coast sample passed. The conversion benchmark is
+not a whole-game speedup or hardware result.
 
 Sound is the PC's AICA engine, `engine/pc/sound.cpp`, rendered on a thread of
 its own into the DSP's buffers: on the system core where the drawing takes the
