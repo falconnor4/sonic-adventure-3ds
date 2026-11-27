@@ -1161,6 +1161,11 @@ static void snap_palettes(void)
  * picture. Sky Deck's sky sets the unlit offsets for its own draw alone. so
  * where either palette or those offsets changed since the last version given,
  * the palettes get a new version */
+#ifdef SA_3DS
+/* the palettes' new versions given */
+uint32_t sa3ds_palette_versions;
+#endif
+
 static void palettes_drawn(uint32_t palette, int32_t points, int specular)
 {
     enum { PALETTE_WORDS = SA_CAP_PALETTE_ENTRIES * 2 };
@@ -1170,10 +1175,13 @@ static void palettes_drawn(uint32_t palette, int32_t points, int specular)
                      : points > SA_CAP_UNLIT_OFFSETS ? SA_CAP_UNLIT_OFFSETS
                                                      : (size_t)points;
 
-    if (memcmp(&palettes_words[from], &sa1_live_colors[from],
-               (specular ? 2 : 1) * PALETTE_WORDS * sizeof palettes_words[0]) != 0 ||
-        memcmp(&palettes_words[unlit], &sa1_live_colors[unlit],
-               offsets * sizeof palettes_words[0]) != 0) {
+    if (!words_same(&palettes_words[from], &sa1_live_colors[from],
+                     (specular ? 2 : 1) * PALETTE_WORDS) ||
+        !words_same(&palettes_words[unlit], &sa1_live_colors[unlit],
+                     offsets)) {
+#ifdef SA_3DS
+        sa3ds_palette_versions++;
+#endif
         snap_palettes();
     }
 }
@@ -1980,20 +1988,19 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
     struct draw_state state = state_now(header, attrs);
 
     if (mode == SA_SHADE_PALETTE) {
-        /* The first material chooses the offset bank for the whole model,
-         * exactly as model_draw below does. Unknown material bounds retain
-         * the conservative two-bank scan. */
+        /* specular as model_draw finds it, by the first meshset's material,
+         * where the draw reads the palette after its own. without materials
+         * to tell, both */
         int specular = 1;
-        if (model->nbMeshset != 0 && model->meshsets != NULL && model->mats != NULL) {
-            uint32_t first_id = model->meshsets[0].type_matId & MATERIAL_ID;
 
-            if (first_id < model->nbMat) {
-                const NJS_MATERIAL *first = &model->mats[first_id];
-                uint32_t first_flags = flags_as_drawn(state.attrs, first->attrflags);
+        if (model->nbMeshset != 0 && model->mats != NULL &&
+            model->meshsets != NULL && materials_named(model) != 0) {
+            const NJS_MATERIAL *first =
+                &model->mats[model->meshsets->type_matId & MATERIAL_ID];
 
-                specular = !(first_flags & NJD_FLAG_IGNORE_SPECULAR) &&
-                           first->specular.color != 0;
-            }
+            specular = !(flags_as_drawn(attrs, first->attrflags) &
+                         NJD_FLAG_IGNORE_SPECULAR) &&
+                       first->specular.color != 0;
         }
         palettes_drawn(state.palette, model->nbPoint, specular);
     }

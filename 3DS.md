@@ -250,9 +250,10 @@ Meshes with finite source positions within +/-2^20 can carry a conservative
 position bound through the scene. Matrix coefficients within +/-2^10 and
 translations within +/-2^30 keep their world corners short of 2^33; a camera
 within +/-2^33 keeps the submitted coordinates well below the 2^40 guard.
-Those batches omit the repeated triangle scan. Every unproved batch, screen
-draw and unbounded camera keeps the original guard, including NaN/infinity
-cases. The bound occupies existing ARM mesh-view padding and changes no
+Those batches omit the repeated coordinate checks; every triangle still
+passes the upstream texture-coordinate guard. Every unproved batch, screen
+draw and unbounded camera also keeps the original position guard, including
+NaN/infinity cases. The bound occupies existing ARM mesh-view padding and changes no
 vertex values.
 
 Triangle submission keeps citro3d's state and uniform updates, then copies

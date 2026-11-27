@@ -431,7 +431,7 @@ void combine(uint32_t flags, bool textured)
  * and its t runs the same way, so a picture's v is t as it is */
 /* the triangles guard collapsed since the log last read them, and the
  * pictures whose view it found the GPU can't take */
-uint32_t unsent_triangles, unsent_views;
+uint32_t unsent_triangles, unsent_views, uv_unsent, uv_moved;
 /* the meshes made, each one's number */
 uint64_t mesh_serial;
 /* the times the DSP played out every buffer before the sound's thread gave
@@ -455,19 +455,60 @@ inline bool sendable(float x, float y, float z)
     return most < (127U + 40U) << 23;
 }
 
+/* texture coordinates past UV_FAR go back toward 0 by a whole number of
+ * the texture's repeats, an even one, which leaves a mirrored wrap as it was
+ * too. a triangle whose coordinates span UV_SPAN or more, or that holds a
+ * NaN or an infinity, the texture unit can't take: the PICA200's float24
+ * sampler stops on them, where the PowerVR samples something */
+constexpr float UV_FAR = 256.0F;
+constexpr float UV_SPAN = 4096.0F;
+
+/* whether a triangle's texture coordinates can go, after a shift toward 0 */
+inline bool uv_sendable(Corner *t)
+{
+    bool far = false;
+
+    for (int a = 0; a < 2; a++) {
+        float lo = std::min(t[0].uv[a], std::min(t[1].uv[a], t[2].uv[a]));
+        float hi = std::max(t[0].uv[a], std::max(t[1].uv[a], t[2].uv[a]));
+
+        /* false for a NaN, as each comparison is */
+        if (!(hi - lo < UV_SPAN)) {
+            return false;
+        }
+        if (lo > -UV_FAR && hi < UV_FAR) {
+            continue;
+        }
+        float shift = 2.0F * floorf(lo * 0.5F);
+
+        for (int k = 0; k < 3; k++) {
+            t[k].uv[a] -= shift;
+        }
+        far = true;
+    }
+    uv_moved += far;
+    return true;
+}
+
 /* the triangles of count corners at out that any corner of keeps from the
  * GPU, each collapsed to safe, which draws nothing */
-void guard(Corner *out, uint32_t count, const float *safe)
+void guard(Corner *out, uint32_t count, const float *safe, bool positions_bounded = false)
 {
     for (uint32_t i = 0; i + 2 < count; i += 3) {
         Corner *t = out + i;
+        bool placed = positions_bounded ||
+                      (sendable(t[0].at[0], t[0].at[1], t[0].at[2]) &&
+                       sendable(t[1].at[0], t[1].at[1], t[1].at[2]) &&
+                       sendable(t[2].at[0], t[2].at[1], t[2].at[2]));
 
-        if (sendable(t[0].at[0], t[0].at[1], t[0].at[2]) &&
-            sendable(t[1].at[0], t[1].at[1], t[1].at[2]) &&
-            sendable(t[2].at[0], t[2].at[1], t[2].at[2])) {
+        if (placed && uv_sendable(t)) {
             continue;
         }
+        if (placed) {
+            uv_unsent++;
+        }
         for (int k = 0; k < 3; k++) {
+            t[k].uv[0] = t[k].uv[1] = 0.0F;
             t[k].at[0] = safe[0];
             t[k].at[1] = safe[1];
             t[k].at[2] = safe[2];
@@ -669,7 +710,13 @@ void draw_triangles(uint32_t *packet, bool &ready, uint32_t first, uint32_t coun
     GPUCMD_AddRawCommands(packet, 22);
 }
 
-void draw_batches(Backend &b, const std::vector<Placed> &placed, float separation)
+/* a single-sided face that turns away goes, as the PC's raster drops it: its
+ * front winds counter-clockwise on the screen, y up. place's turn of the
+ * picture onto the GPU's axes keeps a winding, as Mtx_PerspTilt's does.
+ * without it, a translucent shape showed its inside through its outside.
+ * the bottom screen's HUD, which place_bottom moves, culls nothing */
+void draw_batches(Backend &b, const std::vector<Placed> &placed, float separation,
+                  bool culls)
 {
     /* the state the last batch set, so a batch sets only what differs: each
      * of citro3d's calls marks state the next draw sends the GPU again */
@@ -691,6 +738,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
         0, GPUCMD_HEADER(0, 1, GPUREG_GEOSTAGE_CONFIG2),
         1, GPUCMD_HEADER(0, 15, GPUREG_VTX_FUNC)
     };
+    int culled = 0;
 
     for (const Placed &p : placed) {
         const pc::Batch &batch = *p.batch;
@@ -753,13 +801,22 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             }
             blended = blend_key;
         }
-        uint32_t depth_key = (uint32_t)s.depth << 1 | s.depth_write;
+        /* a blend's triangles come farthest first, and write no depth, as
+         * the PC's blend list writes none: one written would cut the rest of
+         * the blend that lies behind it out where the sort put it first */
+        bool writes = s.depth_write && !s.blend;
+        uint32_t depth_key = (uint32_t)s.depth << 1 | writes;
 
         if (depth_key != tested) {
             batch_counts[4]++;
-            C3D_DepthTest(true, depth_func(s.depth),
-                          s.depth_write ? GPU_WRITE_ALL : GPU_WRITE_COLOR);
+            C3D_DepthTest(true, depth_func(s.depth), writes ? GPU_WRITE_ALL : GPU_WRITE_COLOR);
             tested = depth_key;
+        }
+        int cull = culls && s.cull;
+
+        if (cull != culled) {
+            C3D_CullFace(cull ? GPU_CULL_BACK_CCW : GPU_CULL_NONE);
+            culled = cull;
         }
         if (C3D_GetCmdBufUsage() >= CMDBUF_FULL) {
             dropped_batches += (uint32_t)(&placed.back() - &p) + 1;
@@ -878,11 +935,11 @@ void render(Backend &b)
                 place(vertices[batch.first + i], screen, u.view, b.lens, b.camera,
                       b.corners[sent + i]);
             }
-            if (screen || !bounded_camera ||
-                !(batch.state.flags & pc::BATCH_BOUNDED_WORLD)) {
-                guard(&b.corners[sent], batch.count, screen ? screen_safe : b.ahead);
-            }
-            top.push_back(Placed{&batch, sent, batch.count});
+            bool positions_bounded = !screen && bounded_camera &&
+                                     (batch.state.flags & pc::BATCH_BOUNDED_WORLD);
+            guard(&b.corners[sent], batch.count, screen ? screen_safe : b.ahead,
+                  positions_bounded);
+            top.push_back(Placed{&batch, sent, batch.count / 3 * 3});
         }
         sent += batch.count;
     }
@@ -914,16 +971,17 @@ void render(Backend &b)
         C3D_DepthMap(true, -1.0F, 0.0F);
         C3D_CullFace(GPU_CULL_NONE);
         sa3ds_draw_step = 4;
-        draw_batches(b, top, eyes == 2 ? separation : 0.0F);
+        draw_batches(b, top, eyes == 2 ? separation : 0.0F, true);
     }
     /* the bottom screen: its backdrop, and over it the HUD in play */
     C3D_RenderTargetClear(b.bottom, C3D_CLEAR_ALL, 0x000000ff, 0);
     C3D_FrameDrawOn(b.bottom);
+    C3D_CullFace(GPU_CULL_NONE);
     if (sent > drop) {
         draw_backdrop(b, drop);
     }
     sa3ds_draw_step = 5;
-    draw_batches(b, under, 0.0F);
+    draw_batches(b, under, 0.0F, false);
     sa3ds_draw_step = 6;
     cmdbuf_peak = std::max(cmdbuf_peak, C3D_GetCmdBufUsage());
     sa3ds_ticks_parts[3] += sa3ds_profile_tick() - part_at;
@@ -1324,11 +1382,13 @@ void sa3ds_reuse(uint64_t *worked, uint64_t *reused)
     reuse_worked = reuse_reused = 0;
 }
 
-void sa3ds_unsent(uint32_t *triangles, uint32_t *views)
+void sa3ds_unsent(uint32_t *triangles, uint32_t *views, uint32_t *uv_out, uint32_t *moved)
 {
     *triangles = unsent_triangles;
     *views = unsent_views;
-    unsent_triangles = unsent_views = 0;
+    *uv_out = uv_unsent;
+    *moved = uv_moved;
+    unsent_triangles = unsent_views = uv_unsent = uv_moved = 0;
 }
 
 float sa3ds_cmdbuf_peak(uint32_t *dropped)
