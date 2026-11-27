@@ -195,6 +195,7 @@ $(3DS_DIR)/obj/gen/%.o: build/gen/%.c $(3DS_TREE)/overlaid.txt $(FLOATS) engine/
 # a host source that includes stdio.h gets newlib's, not Shinobi's
 3DS_ENGINE_CFLAGS := $(3DS_ARCH) -std=gnu17 -O2 -g -fno-strict-aliasing -ffp-contract=off -frounding-math -w \
 	-DNONMATCHING -D__ptr32= -D__uptr= -DSA_3DS=1 -DSA_3DS_RAM=$(3DS_RAM) \
+	$(if $(SA3DS_HEAPWATCH),-DSA3DS_HEAPWATCH=1) \
 	-include engine/native/prelude.h -include engine/3ds/prelude.h
 # the C++ side: the runtime's core, SA1's client, which turns the adapter's
 # records into the engine's calls, the PC's readers of the disc and its PVRs,
@@ -320,7 +321,8 @@ $(3DS_DIR)/obj/stubs.o: $(3DS_DIR)/stubs.c
 3DS_ELF   := $(3DS_DIR)/sa3ds.elf
 3DS_IMAGE := $(3DS_DIR)/sa3ds.3dsx
 3DS_ROMFS := $(3DS_DIR)/romfs
-3DS_WRAPS := $(NATIVE_WRAPS) C3D_UpdateUniforms C3Di_SetTex
+# SA3DS_HEAPWATCH=1 logs the heap's large allocations (engine/3ds/heapwatch.c)
+3DS_WRAPS := $(NATIVE_WRAPS) C3D_UpdateUniforms C3Di_SetTex $(if $(SA3DS_HEAPWATCH),malloc calloc realloc memalign free _Znwj _Znaj)
 3DS_ALL_OBJ := $(3DS_LINK_OBJ) $(3DS_DIR)/obj/stubs.o
 $(3DS_ELF): $(3DS_ALL_OBJ) $(3DS_DIR)/sa3ds.ld $(3DS_DIR)/names.txt
 	@$(call status,link,$@)
