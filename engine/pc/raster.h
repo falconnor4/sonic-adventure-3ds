@@ -50,6 +50,8 @@ constexpr uint32_t BATCH_SPRITE_2D = 1024;
 /* The 3DS's mesh path proved every world component short of 2^33. A backend
  * can omit the 2^40 corner guard when its camera is bounded too. */
 constexpr uint32_t BATCH_BOUNDED_WORLD = 2048;
+/* Stored mesh UVs need neither shifting nor rejection by the 3DS guard. */
+constexpr uint32_t BATCH_BOUNDED_UV = 4096;
 
 /* how a batch samples its texture. the low two bits hold an SA_FILTER_
  * value. SAMPLE_ADJUST holds the mipmap's D adjust as a material's mip_bias

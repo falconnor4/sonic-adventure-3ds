@@ -492,7 +492,8 @@ inline bool uv_sendable(Corner *t)
 
 /* the triangles of count corners at out that any corner of keeps from the
  * GPU, each collapsed to safe, which draws nothing */
-void guard(Corner *out, uint32_t count, const float *safe, bool positions_bounded = false)
+void guard(Corner *out, uint32_t count, const float *safe, bool positions_bounded = false,
+            bool uv_bounded = false)
 {
     for (uint32_t i = 0; i + 2 < count; i += 3) {
         Corner *t = out + i;
@@ -501,7 +502,7 @@ void guard(Corner *out, uint32_t count, const float *safe, bool positions_bounde
                        sendable(t[1].at[0], t[1].at[1], t[1].at[2]) &&
                        sendable(t[2].at[0], t[2].at[1], t[2].at[2]));
 
-        if (placed && uv_sendable(t)) {
+        if (placed && (uv_bounded || uv_sendable(t))) {
             continue;
         }
         if (placed) {
@@ -937,8 +938,12 @@ void render(Backend &b)
             }
             bool positions_bounded = !screen && bounded_camera &&
                                      (batch.state.flags & pc::BATCH_BOUNDED_WORLD);
-            guard(&b.corners[sent], batch.count, screen ? screen_safe : b.ahead,
-                  positions_bounded);
+            bool uv_bounded = (batch.state.flags & pc::BATCH_BOUNDED_UV) != 0;
+
+            if (!positions_bounded || !uv_bounded) {
+                guard(&b.corners[sent], batch.count, screen ? screen_safe : b.ahead,
+                      positions_bounded, uv_bounded);
+            }
             top.push_back(Placed{&batch, sent, batch.count / 3 * 3});
         }
         sent += batch.count;

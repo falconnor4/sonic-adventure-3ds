@@ -122,5 +122,46 @@ int main() {
         }
         parsed.bounded_points = true;
     }
+    /* UV proof is strict at +/-256, includes both components of every
+     * corner, and never applies to generated environment coordinates. */
+    struct UvMesh { SmallMesh mesh; float uv[6]; } uv_mesh{};
+    uv_mesh.mesh = small;
+    uv_mesh.mesh.set.head.flags = SA_MESHSET_UV;
+    struct UvCase { float value; bool bounded; } uv_cases[] = {
+        {0.0F, true}, {-0.0F, true},
+        {std::nextafter(256.0F, 0.0F), true},
+        {std::nextafter(-256.0F, 0.0F), true},
+        {256.0F, false}, {-256.0F, false}, {4096.0F, false},
+        {inf, false}, {-inf, false}, {nan, false}
+    };
+    std::memset(draw.object_to_world, 0, sizeof draw.object_to_world);
+    draw.object_to_world[0] = draw.object_to_world[5] = draw.object_to_world[10] = 1.0F;
+    for (const auto &c : uv_cases) for (int component = 0; component < 6; component++) {
+        std::memset(uv_mesh.uv, 0, sizeof uv_mesh.uv);
+        uv_mesh.uv[component] = c.value;
+        if (!pc::mesh_view(&uv_mesh, sizeof uv_mesh, parsed) || parsed.bounded_uv != c.bounded) {
+            std::fprintf(stderr, "UV bounds changed\n"); return 1;
+        }
+        for (bool env : {false, true}) {
+            parsed.bounded_uv = c.bounded;
+            mat.flags = env ? SA_MAT_ENV : 0;
+            scene.begin(picture);
+            scene.draw(draw, parsed, &mat, &texture, shade);
+            scene.finish();
+            if (scene.batches().size() != 1 ||
+                ((scene.batches()[0].state.flags & pc::BATCH_BOUNDED_UV) != 0) != (c.bounded && !env)) {
+                std::fprintf(stderr, "UV proof applied to an unproved draw\n"); return 1;
+            }
+            auto proved = scene.vertices();
+            parsed.bounded_uv = false;
+            scene.begin(picture);
+            scene.draw(draw, parsed, &mat, &texture, shade);
+            scene.finish();
+            if (proved.size() != scene.vertices().size() ||
+                std::memcmp(proved.data(), scene.vertices().data(), proved.size() * sizeof(pc::Vertex)) != 0) {
+                std::fprintf(stderr, "UV proof changed vertices\n"); return 1;
+            }
+        }
+    }
     return 0;
 }

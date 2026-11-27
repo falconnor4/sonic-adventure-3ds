@@ -32,7 +32,10 @@ struct MeshView {
 #ifdef SA_3DS
     /* mesh_view checked every immutable position component within +/-2^20.
      * Manual or mutable views leave this false. Fills ARM's alignment gap. */
-    uint32_t bounded_points = 0;
+    uint16_t bounded_points = 0;
+    /* Stored UVs lie strictly inside (-256,256), or are absent. Environment
+     * maps generate other UVs and do not inherit this proof. */
+    uint16_t bounded_uv = 0;
 #endif
     /* the mesh's own number among those its host made, which a host that
      * keeps a mesh's bytes for as long as the number lives gives it, else 0.

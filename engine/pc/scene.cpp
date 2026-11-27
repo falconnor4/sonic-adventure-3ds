@@ -168,6 +168,9 @@ bool mesh_view(const void *bytes, uint32_t size, MeshView &view)
     view.sets = b + sets;
     view.count = head.points;
     view.meshsets = head.meshsets;
+#ifdef SA_3DS
+    view.bounded_uv = true;
+#endif
     at = sets;
     for (uint32_t i = 0; i < head.meshsets; i++) {
         sa_meshset set;
@@ -192,6 +195,21 @@ bool mesh_view(const void *bytes, uint32_t size, MeshView &view)
                 return false;
             }
         }
+#ifdef SA_3DS
+        if ((set.flags & SA_MESHSET_UV) && view.bounded_uv) {
+            const uint8_t *uv = b + next - uint64_t{set.corners} * 8;
+
+            for (uint32_t c = 0; c < set.corners * 2; c++) {
+                uint32_t bits;
+
+                memcpy(&bits, uv + c * 4, sizeof bits);
+                if ((bits & 0x7fffffffU) >= ((127U + 8U) << 23)) {
+                    view.bounded_uv = false;
+                    break;
+                }
+            }
+        }
+#endif
         view.triangles += set.corners / 3;
         if (set.material >= view.materials) {
             view.materials = set.material + 1U;
@@ -816,6 +834,9 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
 #ifdef SA_3DS
         if (bounded_world) {
             state.flags |= BATCH_BOUNDED_WORLD;
+        }
+        if (mesh.bounded_uv && !(mat.flags & SA_MAT_ENV)) {
+            state.flags |= BATCH_BOUNDED_UV;
         }
 #endif
         state.texture = tex;
