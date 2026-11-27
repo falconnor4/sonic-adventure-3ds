@@ -62,6 +62,35 @@ int main() {
         std::fprintf(stderr, "scratch-buffer scene changed: %016llx\n", hash);
         return 1;
     }
+    /* Palette point colors and material overrides must share RGBA byte
+     * order, including the per-point unlit offset and constant tint. */
+    {
+        pc::MeshView colored = mesh; colored.count = 128;
+        sa_draw tinted = draw; tinted.tint = 0x7f123456;
+        sa_shade palette = shade; palette.mode = SA_SHADE_PALETTE;
+        uint32_t tex = 1;
+        for (uint32_t i : {0U, 64U, 127U})
+            palettes[SA_PALETTES * SA_PALETTE_ENTRIES * 2 + i] = 0x7f123456;
+        for (uint32_t flags : {uint32_t(SA_MAT_CONSTANT), uint32_t(SA_MAT_WHITE),
+                              uint32_t(SA_MAT_UNLIT | SA_MAT_TEXTURE | SA_MAT_BLEND),
+                              uint32_t(SA_MAT_CONSTANT | SA_MAT_UNLIT | SA_MAT_TEXTURE | SA_MAT_BLEND)}) {
+            sa_material material = mat; material.flags = flags; material.alpha = 0x99;
+            uint32_t expected = flags & SA_MAT_CONSTANT ? 0x99563412
+                                : flags & SA_MAT_WHITE ? 0xffffffff : 0x99ffffff;
+            scene.begin(picture); scene.palettes(palettes.data());
+            scene.draw(tinted, colored, &material, &tex, palette);
+            scene.finish();
+            if (scene.vertices().size() != 3) {
+                std::fprintf(stderr, "palette material triangle missing\n"); return 1;
+            }
+            for (const auto &vertex : scene.vertices()) {
+                if (vertex.base != expected ||
+                    ((flags & SA_MAT_UNLIT) && vertex.offset != 0x7f563412)) {
+                    std::fprintf(stderr, "palette material byte order changed\n"); return 1;
+                }
+            }
+        }
+    }
     /* Retained blend spans survive vector growth and refresh their view
      * depths. Compare cached frames with a fresh placement of the same
      * opaque and blended draws; three 3000-triangle spans exceed the initial

@@ -48,6 +48,24 @@ uint32_t rgba(uint32_t argb)
            (argb & 0xff000000);
 }
 
+/* An ordinary opaque palette meshset only gathers prepared points,
+ * colors and stored UVs. Its material changes neither color. */
+void palette_triangle(Vertex *tri, const uint16_t *corners, const float *uv,
+                      const float *world, const uint32_t *base,
+                      const uint32_t *offset)
+{
+    for (int k = 0; k < 3; k++) {
+        uint32_t i = corners[k];
+        Vertex &out = tri[k];
+
+        memcpy(out.at, world + i * 3, sizeof out.at);
+        out.base = base[i];
+        out.offset = offset[i];
+        out.uv[0] = uv != nullptr ? uv[k * 2] : 0.0F;
+        out.uv[1] = uv != nullptr ? uv[k * 2 + 1] : 0.0F;
+    }
+}
+
 /* append triangles of one state to list. they join the last batch where it
  * has the same state */
 void add(std::vector<Vertex> &list, std::vector<Batch> &batches,
@@ -719,6 +737,7 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
      * world where lights light it, and the env map's uv where a material
      * takes it. a point leaves the rest unworked, which no corner reads */
     bool want_palette = shade.mode == SA_SHADE_PALETTE;
+    uint32_t tint = want_palette ? rgba(d.tint) : d.tint;
     bool want_intensity = shade.mode != SA_SHADE_PALETTE && shade.mode != SA_SHADE_LIGHTS;
     bool want_normal = shade.mode == SA_SHADE_LIGHTS && lights != nullptr;
     bool want_env = false;
@@ -784,10 +803,13 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                             ? (scaled < 255.0F ? static_cast<int>(scaled) : 255)
                             : 0;
             uint32_t at = offsets + entry * 2;
+            /* Palette colors are material-independent until corners are
+             * gathered. Convert them once per point to the raster's RGBA,
+             * rather than once for each corner that names the point. */
             base_[i] = words != nullptr
-                           ? words[pal * SA_PALETTE_ENTRIES * 2 + entry * 2]
+                           ? rgba(words[pal * SA_PALETTE_ENTRIES * 2 + entry * 2])
                            : 0;
-            offset_[i] = words != nullptr && at < WORDS ? words[at] : 0;
+            offset_[i] = words != nullptr && at < WORDS ? rgba(words[at]) : 0;
         }
         if (!want_normal && !want_env) {
             continue;
@@ -860,6 +882,8 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         state.cull = mat.flags & SA_MAT_CULL ? 1 : 0;
         uint32_t alpha = static_cast<uint32_t>(mat.alpha) << 24;
         Vertex blended_corners[3];
+        bool palette_plain = want_palette && !blended && !white &&
+                             !(mat.flags & (SA_MAT_CONSTANT | SA_MAT_UNLIT | SA_MAT_ENV));
 
         /* an opaque meshset's triangles share its state, so they join one
          * batch as add would join them a triangle at a time: the last batch
@@ -887,62 +911,67 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         for (uint32_t c = 0; c + 2 < head.corners; c += 3) {
             Vertex *tri = blended ? blended_corners : vertices_.data() + run_first + c;
 
-            for (int k = 0; k < 3; k++) {
-                uint32_t i = corners[c + k];
-                Vertex &out = tri[k];
-                uint32_t b = base_[i];
-                uint32_t o = offset_[i];
+            if (palette_plain) {
+                palette_triangle(tri, corners + c, uv != nullptr ? uv + c * 2 : nullptr,
+                                 world_.data(), base_.data(), offset_.data());
+            } else {
+                for (int k = 0; k < 3; k++) {
+                    uint32_t i = corners[c + k];
+                    Vertex &out = tri[k];
+                    uint32_t b = base_[i];
+                    uint32_t o = offset_[i];
 
-                memcpy(out.at, &world_[i * 3], sizeof out.at);
-                if (shade.mode == SA_SHADE_LIGHTS) {
-                    /* a point is lit once for each material, as
-                     * njModel.c's lit_key keeps it. a draw with no lights
-                     * and an unlit material take the material's color */
-                    if (lights == nullptr || (mat.flags & SA_MAT_UNLIT)) {
+                    memcpy(out.at, &world_[i * 3], sizeof out.at);
+                    if (shade.mode == SA_SHADE_LIGHTS) {
+                        /* a point is lit once for each material, as
+                         * njModel.c's lit_key keeps it. a draw with no lights
+                         * and an unlit material take the material's color */
+                        if (lights == nullptr || (mat.flags & SA_MAT_UNLIT)) {
+                            b = mat.diffuse;
+                            o = 0;
+                        } else {
+                            if (lit_[i] != head.material + 1U) {
+                                ninja_lit(*lights, mat, &world_[i * 3],
+                                          &normal_[i * 3], base_[i], offset_[i]);
+                                lit_[i] = head.material + 1U;
+                            }
+                            b = base_[i];
+                            o = offset_[i];
+                        }
+                    } else if (shade.mode == SA_SHADE_LINEAR &&
+                               (mat.flags & SA_MAT_UNLIT)) {
                         b = mat.diffuse;
                         o = 0;
-                    } else {
-                        if (lit_[i] != head.material + 1U) {
-                            ninja_lit(*lights, mat, &world_[i * 3],
-                                      &normal_[i * 3], base_[i], offset_[i]);
-                            lit_[i] = head.material + 1U;
-                        }
-                        b = base_[i];
-                        o = offset_[i];
+                    } else if (shade.mode != SA_SHADE_PALETTE) {
+                        b = ninja_scaled(mat.diffuse, intensity_[i]);
+                        o = 0;
+                    } else if (mat.flags & SA_MAT_CONSTANT) {
+                        b = alpha | (tint & 0xffffff);
+                    } else if (blended && ((mat.flags & SA_MAT_UNLIT) || white)) {
+                        b = alpha | 0xffffff;
+                    } else if (blended) {
+                        b = alpha | (b & 0xffffff);
+                    } else if (white) {
+                        b |= 0xffffff;
                     }
-                } else if (shade.mode == SA_SHADE_LINEAR &&
-                           (mat.flags & SA_MAT_UNLIT)) {
-                    b = mat.diffuse;
-                    o = 0;
-                } else if (shade.mode != SA_SHADE_PALETTE) {
-                    b = ninja_scaled(mat.diffuse, intensity_[i]);
-                    o = 0;
-                } else if (mat.flags & SA_MAT_CONSTANT) {
-                    b = alpha | (d.tint & 0xffffff);
-                } else if (blended && ((mat.flags & SA_MAT_UNLIT) || white)) {
-                    b = alpha | 0xffffff;
-                } else if (blended) {
-                    b = alpha | (b & 0xffffff);
-                } else if (white) {
-                    b |= 0xffffff;
-                }
-                if (shade.mode == SA_SHADE_PALETTE &&
-                    (mat.flags & SA_MAT_UNLIT) &&
-                    (mat.flags & SA_MAT_TEXTURE)) {
-                    uint32_t word = SA_PALETTES * SA_PALETTE_ENTRIES * 2 + i;
-                    o = word < WORDS ? words[word] : 0;
-                }
-                out.base = rgba(b);
-                out.offset = rgba(o);
-                if (mat.flags & SA_MAT_ENV) {
-                    out.uv[0] = env_[i * 2];
-                    out.uv[1] = env_[i * 2 + 1];
-                } else if (uv != nullptr) {
-                    out.uv[0] = uv[(c + k) * 2];
-                    out.uv[1] = uv[(c + k) * 2 + 1];
-                } else {
-                    out.uv[0] = 0.0F;
-                    out.uv[1] = 0.0F;
+                    if (shade.mode == SA_SHADE_PALETTE &&
+                        (mat.flags & SA_MAT_UNLIT) &&
+                        (mat.flags & SA_MAT_TEXTURE)) {
+                        uint32_t word = SA_PALETTES * SA_PALETTE_ENTRIES * 2 + i;
+                        o = word < WORDS ? rgba(words[word]) : 0;
+                    }
+                    out.base = want_palette ? b : rgba(b);
+                    out.offset = want_palette ? o : rgba(o);
+                    if (mat.flags & SA_MAT_ENV) {
+                        out.uv[0] = env_[i * 2];
+                        out.uv[1] = env_[i * 2 + 1];
+                    } else if (uv != nullptr) {
+                        out.uv[0] = uv[(c + k) * 2];
+                        out.uv[1] = uv[(c + k) * 2 + 1];
+                    } else {
+                        out.uv[0] = 0.0F;
+                        out.uv[1] = 0.0F;
+                    }
                 }
             }
             if (blended) {

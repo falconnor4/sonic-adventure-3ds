@@ -234,6 +234,17 @@ must match; missing or changed snapshots use the original hash path. Only
 copy. Setting the callback clears them, and threaded drawing leaves it off.
 The adapter fixture writes identical capture files with snapshots on and off.
 
+Palette-lit points keep their prepared base and offset colors in RGBA order,
+so each corner need not convert them again. Ordinary opaque palette meshsets
+also gather their points without the per-corner material/shading branches;
+constant tint, white, unlit and environment-mapped cases retain their required
+overrides. No scratch array is added. Before/after vertex and batch bytes
+matched across all four blend modes and material-flag combinations. The
+focused material-color regression and native image build passed. In the same
+Old-mode Emerald Coast sample, scene processing fell from 7.23 to 7.08 ms
+per original tick and total time from 26.10 to 25.94 ms, about 19.3 rendered
+FPS. This is a measured emulator sample, not whole-stage or hardware parity.
+
 A replay copies each retained blended-triangle span in one vector insertion,
 then refreshes its view depths in place. Its state, corner bytes and ordering
 are unchanged. The focused scene test compares cached and fresh frames while
