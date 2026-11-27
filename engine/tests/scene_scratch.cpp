@@ -1,6 +1,8 @@
 /* a large palette mesh followed by smaller meshes that use the optional
  * scratch lists, then the large mesh again. exercise every shading mode,
  * environment mapping and absent normals without any owner data */
+#include <cmath>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -59,6 +61,66 @@ int main() {
     if (hash != 0xeeb020bfcee8f07bULL) {
         std::fprintf(stderr, "scratch-buffer scene changed: %016llx\n", hash);
         return 1;
+    }
+    /* Parsed mesh bounds reject nonfinite and just-outside inputs. The
+     * additional state bit must never alter a generated vertex. */
+    struct SmallMesh {
+        sa_mesh head;
+        float points[9];
+        Set set;
+    } small{};
+    small.head.points = 3;
+    small.head.meshsets = small.head.materials = 1;
+    small.set.head.corners = 3;
+    small.set.corners[0] = 0; small.set.corners[1] = 1; small.set.corners[2] = 2;
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    struct PointCase { float value; bool bounded; } point_cases[] = {
+        {0.0F, true}, {-0.0F, true}, {0x1p20F, true}, {-0x1p20F, true},
+        {std::nextafter(0x1p20F, inf), false},
+        {std::nextafter(-0x1p20F, -inf), false},
+        {inf, false}, {-inf, false}, {nan, false}
+    };
+    pc::MeshView parsed;
+    for (const auto &c : point_cases) {
+        small.points[0] = c.value;
+        if (!pc::mesh_view(&small, sizeof small, parsed) || parsed.bounded_points != c.bounded) {
+            std::fprintf(stderr, "point bounds changed\n"); return 1;
+        }
+    }
+    small.points[0] = 0x1p20F;
+    if (!pc::mesh_view(&small, sizeof small, parsed)) return 1;
+    struct MatrixCase { float scale, place; bool bounded; } matrix_cases[] = {
+        {1.0F, 0.0F, true}, {0x1p10F, 0x1p30F, true},
+        {std::nextafter(0x1p10F, inf), 0.0F, false},
+        {1.0F, std::nextafter(0x1p30F, inf), false},
+        {nan, 0.0F, false}, {1.0F, inf, false}
+    };
+    mat.flags = 0; shade.mode = SA_SHADE_LINEAR;
+    for (const auto &c : matrix_cases) {
+        draw.object_to_world[0] = c.scale; draw.object_to_world[3] = c.place;
+        scene.begin(picture);
+        scene.draw(draw, parsed, &mat, &texture, shade);
+        scene.finish();
+        if (scene.batches().size() != 1 ||
+            ((scene.batches()[0].state.flags & pc::BATCH_BOUNDED_WORLD) != 0) != c.bounded) {
+            std::fprintf(stderr, "world bounds changed\n"); return 1;
+        }
+        auto proved = scene.vertices();
+        if (c.bounded) {
+            for (const auto &v : proved) for (float x : v.at) {
+                if (!(std::fabs(x) < 0x1p33F)) return 1;
+            }
+        }
+        parsed.bounded_points = false;
+        scene.begin(picture);
+        scene.draw(draw, parsed, &mat, &texture, shade);
+        scene.finish();
+        if (proved.size() != scene.vertices().size() ||
+            std::memcmp(proved.data(), scene.vertices().data(), proved.size() * sizeof(pc::Vertex)) != 0) {
+            std::fprintf(stderr, "bounds metadata changed vertices\n"); return 1;
+        }
+        parsed.bounded_points = true;
     }
     return 0;
 }

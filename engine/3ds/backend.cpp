@@ -848,6 +848,11 @@ void render(Backend &b)
     if (b.world_bad) {
         unsent_views++;
     }
+    /* A proved world corner is short of 2^33. Subtracting a camera within
+     * +/-2^33 stays short of 2^34, well inside guard's 2^40 threshold. */
+    bool bounded_camera = fabsf(b.camera[0]) <= 0x1p33F &&
+                          fabsf(b.camera[1]) <= 0x1p33F &&
+                          fabsf(b.camera[2]) <= 0x1p33F;
     for (const pc::Batch &batch : batches) {
         bool screen = (batch.state.flags & pc::BATCH_SCREEN) != 0;
 
@@ -873,7 +878,10 @@ void render(Backend &b)
                 place(vertices[batch.first + i], screen, u.view, b.lens, b.camera,
                       b.corners[sent + i]);
             }
-            guard(&b.corners[sent], batch.count, screen ? screen_safe : b.ahead);
+            if (screen || !bounded_camera ||
+                !(batch.state.flags & pc::BATCH_BOUNDED_WORLD)) {
+                guard(&b.corners[sent], batch.count, screen ? screen_safe : b.ahead);
+            }
             top.push_back(Placed{&batch, sent, batch.count});
         }
         sent += batch.count;

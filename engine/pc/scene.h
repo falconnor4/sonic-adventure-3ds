@@ -29,6 +29,11 @@ struct MeshView {
     uint32_t meshsets = 0;
     uint32_t materials = 0; /* a draw's list must be this long */
     uint32_t triangles = 0;
+#ifdef SA_3DS
+    /* mesh_view checked every immutable position component within +/-2^20.
+     * Manual or mutable views leave this false. Fills ARM's alignment gap. */
+    uint32_t bounded_points = 0;
+#endif
     /* the mesh's own number among those its host made, which a host that
      * keeps a mesh's bytes for as long as the number lives gives it, else 0.
      * reuse matches draws by it */

@@ -198,6 +198,18 @@ bool mesh_view(const void *bytes, uint32_t size, MeshView &view)
         }
         at = next;
     }
+#ifdef SA_3DS
+    view.bounded_points = true;
+    for (uint32_t i = 0; i < head.points * 3; i++) {
+        uint32_t bits;
+
+        memcpy(&bits, &view.points[i], sizeof bits);
+        if ((bits & 0x7fffffffU) > ((127U + 20U) << 23)) {
+            view.bounded_points = false;
+            break;
+        }
+    }
+#endif
     return head.materials >= view.materials;
 }
 
@@ -661,6 +673,15 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         light[k] = w[k] * shade.light[0] + w[4 + k] * shade.light[1] +
                    w[8 + k] * shade.light[2];
     }
+#ifdef SA_3DS
+    /* Each row has three products at most 2^20 * 2^10, plus a translation
+     * at most 2^30. Even with float rounding the result is short of 2^33.
+     * Replayed runs retain the proof for the vertices they actually reuse. */
+    bool bounded_world = mesh.bounded_points;
+    for (int i = 0; i < 12 && bounded_world; i++) {
+        bounded_world = fabsf(w[i]) <= (i % 4 == 3 ? 0x1p30F : 0x1p10F);
+    }
+#endif
     uint32_t points = mesh.count;
     bool specular = (materials[0].flags & SA_MAT_SPECULAR) != 0;
     uint32_t pal = shade.palette & 7;
@@ -792,6 +813,11 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                       (blended ? 0 : BATCH_OPAQUE) |
                       (shade.mode == SA_SHADE_LIGHTS ? BATCH_NEAR : 0) |
                       static_cast<uint32_t>(shade.fog & 3) << BATCH_FOG_SHIFT;
+#ifdef SA_3DS
+        if (bounded_world) {
+            state.flags |= BATCH_BOUNDED_WORLD;
+        }
+#endif
         state.texture = tex;
         state.sample = sample_of(mat.filter, mat.mip_bias) |
                        (mat.flags & SA_MAT_CLAMP_U ? SAMPLE_CLAMP_U : 0) |
