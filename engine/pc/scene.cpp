@@ -48,18 +48,19 @@ uint32_t rgba(uint32_t argb)
            (argb & 0xff000000);
 }
 
-/* An ordinary opaque palette meshset only gathers prepared points,
- * colors and stored UVs. Its material changes neither color. */
+/* Ordinary palette meshsets gather prepared colors and stored UVs. A
+ * translucent material replaces only the base alpha before sorting. */
+template<bool Blended>
 void palette_triangle(Vertex *tri, const uint16_t *corners, const float *uv,
                       const float *world, const uint32_t *base,
-                      const uint32_t *offset)
+                      const uint32_t *offset, uint32_t alpha = 0)
 {
     for (int k = 0; k < 3; k++) {
         uint32_t i = corners[k];
         Vertex &out = tri[k];
 
         memcpy(out.at, world + i * 3, sizeof out.at);
-        out.base = base[i];
+        out.base = Blended ? alpha | (base[i] & 0xffffff) : base[i];
         out.offset = offset[i];
         out.uv[0] = uv != nullptr ? uv[k * 2] : 0.0F;
         out.uv[1] = uv != nullptr ? uv[k * 2 + 1] : 0.0F;
@@ -882,7 +883,7 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         state.cull = mat.flags & SA_MAT_CULL ? 1 : 0;
         uint32_t alpha = static_cast<uint32_t>(mat.alpha) << 24;
         Vertex blended_corners[3];
-        bool palette_plain = want_palette && !blended && !white &&
+        bool palette_plain = want_palette && !white &&
                              !(mat.flags & (SA_MAT_CONSTANT | SA_MAT_UNLIT | SA_MAT_ENV));
 
         /* an opaque meshset's triangles share its state, so they join one
@@ -912,8 +913,15 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
             Vertex *tri = blended ? blended_corners : vertices_.data() + run_first + c;
 
             if (palette_plain) {
-                palette_triangle(tri, corners + c, uv != nullptr ? uv + c * 2 : nullptr,
-                                 world_.data(), base_.data(), offset_.data());
+                if (blended) {
+                    palette_triangle<true>(tri, corners + c,
+                                           uv != nullptr ? uv + c * 2 : nullptr,
+                                           world_.data(), base_.data(), offset_.data(), alpha);
+                } else {
+                    palette_triangle<false>(tri, corners + c,
+                                            uv != nullptr ? uv + c * 2 : nullptr,
+                                            world_.data(), base_.data(), offset_.data());
+                }
             } else {
                 for (int k = 0; k < 3; k++) {
                     uint32_t i = corners[c + k];

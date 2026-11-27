@@ -302,6 +302,16 @@ overrides. No scratch array is added. Before/after vertex and batch bytes
 matched across all four blend modes and material-flag combinations. The
 focused material-color regression and native image build passed.
 
+Ordinary translucent palette meshsets use the same gather, replacing the
+base alpha with the material's before the existing triangle sort. Constant,
+white, unlit and environment cases keep the general path. A before/after
+comparison matched vertex bytes in 131,072 material, alpha, normal and stored-UV
+cases. The native build passed; an Old-model Azahar spindash profile at 100%
+CPU, with audio mixing and antialiasing enabled, reduced mesh-point work from
+6.67 to 6.33 ms per vsync. The ending state and screenshot matched with no
+dropped geometry. Diagnostic profiling was enabled; this is neither a stable
+30 FPS result nor a hardware measurement.
+
 A replay copies each retained blended-triangle span in one vector insertion,
 then refreshes its view depths in place. Its state, corner bytes and ordering
 are unchanged. The focused scene test compares cached and fresh frames while
