@@ -244,11 +244,26 @@ void Scene::open(uint32_t blend)
  * word go in alone */
 /* x's cell on a grid of steps a unit; one that is no number, or past the
  * grid's reach, its bits */
-static int32_t on_grid(float x, float steps)
+static int32_t on_grid(float x, float steps, bool nearest)
 {
     float scaled = x * steps;
 
     if (scaled > -1e9F && scaled < 1e9F) {
+#if defined(SA_3DS) && defined(__arm__)
+        /* The renderer normally uses nearest rounding. Only that mode is
+         * checked against newlib's round-and-unpack path: other modes keep
+         * the library's behavior, including its treatment of tiny values. */
+        if (nearest) {
+            float integral;
+            int32_t cell;
+
+            __asm__ volatile("vcvtr.s32.f32 %0, %1" : "=t"(integral) : "t"(scaled));
+            memcpy(&cell, &integral, sizeof cell);
+            return cell;
+        }
+#else
+        (void)nearest;
+#endif
         return static_cast<int32_t>(lrintf(scaled));
     }
     int32_t bits;
@@ -352,16 +367,23 @@ uint64_t Scene::key_of(const sa_draw &d, const MeshView &mesh,
     uint64_t h = 0xcbf29ce484222325ULL;
 
     int32_t grid[15];
+    bool nearest = false;
+#if defined(SA_3DS) && defined(__arm__)
+    uint32_t control;
+
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(control));
+    nearest = (control & (3U << 22)) == 0;
+#endif
 
     /* the matrix and the light on a grid, rather than as they are: the
      * capture gives a still model's matrix through the view's inverse, and
      * a moving camera leaves it some float's rounding off each picture.
      * replay holds a match to close() */
     for (int i = 0; i < 12; i++) {
-        grid[i] = on_grid(d.object_to_world[i], i % 4 == 3 ? 4.0F : 1024.0F);
+        grid[i] = on_grid(d.object_to_world[i], i % 4 == 3 ? 4.0F : 1024.0F, nearest);
     }
     for (int i = 0; i < 3; i++) {
-        grid[12 + i] = on_grid(shade.light[i], 1024.0F);
+        grid[12 + i] = on_grid(shade.light[i], 1024.0F, nearest);
     }
     h = hash_bytes(h, &mesh.serial, sizeof mesh.serial);
     h = hash_bytes(h, grid, sizeof grid);

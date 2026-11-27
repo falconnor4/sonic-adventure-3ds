@@ -224,6 +224,12 @@ the same retention rules, including scene-held resources. The bitmaps cost
 10 KiB with the 3DS table sizes; the adapter regression's captured bytes
 are unchanged.
 
+On ARM, the scene cache rounds its matrix/light grid with VFP in nearest
+mode, avoiding fifteen calls per draw to newlib's software `lrintf` path.
+Other rounding modes retain `lrintf`; a native Azahar probe compared 800,800
+inputs across all four modes against that linked library. The grid scale,
+cache keys and reuse tolerances are unchanged.
+
 Triangle submission keeps citro3d's state and uniform updates, then copies
 its fixed array-draw command packet in one block instead of making eleven
 small command writes. The first draw of each framebuffer uses
