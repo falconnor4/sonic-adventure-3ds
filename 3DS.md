@@ -314,6 +314,20 @@ mismatch keeps that draw list on the ordinary path. This uses citro3d's
 exported internal `C3Di_UpdateContext` entry point. Draw order, vertex data,
 textures, depth and blending remain under the same rules.
 
+Backend-owned 2D textures retain the eight words that bind texture unit zero.
+Only the sampler word changes during drawing. The descriptor is lent only
+for that context update; address and metadata mismatches use citro3d. The
+first eligible bind runs the installed library and compares its actual
+packet; a mismatch disables the shortcut. Texture-cache and context handling
+remain in citro3d. The packet follows
+[citro3d 1.7.1's texture binder](https://github.com/devkitPro/citro3d/blob/v1.7.1/source/texture.c)
+and costs 36 bytes per texture slot. An ARM probe matched 4000 prepared and
+fallback cases; its 200,000-bind sample took about 40% fewer ticks. The native
+build and runtime packet check passed. In the same Old-mode Emerald Coast
+sample, submission fell from 5.33 to 5.18 ms per original tick and total time
+from 25.94 to 25.82 ms (about 19.4 rendered FPS), with no dropped geometry.
+These are emulator observations, not physical Old 3DS results.
+
 Inside a batch list, placement and eye changes still flush uniforms through
 citro3d. Batches that change neither can omit its two uniform-table scans,
 after the first ordinary draw has synchronized shader constants. Shader

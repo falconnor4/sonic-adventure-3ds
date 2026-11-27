@@ -36,6 +36,7 @@
 #include "scene.h"
 #include "sound.h"
 #include "texels.h"
+#include "texture_commands.h"
 
 #include "draw.v.shbin.h"
 #include "prelude.h"
@@ -135,6 +136,7 @@ struct Corner {
 struct Texture {
     C3D_Tex tex;
     bool live = false;
+    sa3ds_texture_commands commands;
 };
 
 struct Resource {
@@ -327,6 +329,7 @@ bool make_texture(Backend &b, const pc::Image &image, uint32_t &index)
                   static_cast<uint16_t *>(made.tex.data), w, h, columns);
     C3D_TexFlush(&made.tex);
     made.live = true;
+    made.commands = sa3ds_make_texture_commands(made.tex);
     index = keep_texture(b, made);
     return true;
 }
@@ -346,6 +349,7 @@ bool copy_texture(Backend &b, const sa_gpu_texels &head, const uint8_t *texels, 
     C3D_TexFlush(&made.tex);
     sa3ds_texture_step = 2;
     made.live = true;
+    made.commands = sa3ds_make_texture_commands(made.tex);
     index = keep_texture(b, made);
     return true;
 }
@@ -823,7 +827,18 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             dropped_batches += (uint32_t)(&placed.back() - &p) + 1;
             return;
         }
+        /* The descriptor is borrowed only while this draw updates context;
+         * no pointer into the texture vector survives a resource change. */
+        if (textured) {
+            Texture &texture = b.textures[s.texture - 1];
+
+            texture.commands.words[3] = texture.tex.param;
+            sa3ds_bound_texture = &texture.tex;
+            sa3ds_bound_texture_commands = &texture.commands;
+        }
         draw_triangles(packet, packet_ready, p.first, p.count, uniforms_changed);
+        sa3ds_bound_texture = nullptr;
+        sa3ds_bound_texture_commands = nullptr;
         batch_counts[0]++;
     }
 }
