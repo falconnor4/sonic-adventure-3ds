@@ -11,6 +11,7 @@
 void __real_pad_scan(void);
 
 int native_scripted;
+int (*native_keys_more)(char *line, uint32_t bytes);
 static FILE *keys;
 static struct native_pad *pad_record;
 
@@ -45,8 +46,12 @@ static void next_keys(void)
         x = next_x;
         y = next_y;
         next_x = next_y = 0;
-        if (!fgets(line, sizeof line, keys) ||
-            sscanf(line, "%lu %x %d %d", &at, &next, &next_x, &next_y) < 2) {
+        int got = fgets(line, sizeof line, keys) != NULL;
+
+        if (!got && native_keys_more) {
+            got = native_keys_more(line, sizeof line);
+        }
+        if (!got || sscanf(line, "%lu %x %d %d", &at, &next, &next_x, &next_y) < 2) {
             fclose(keys);
             keys = NULL;
         }

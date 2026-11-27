@@ -23,6 +23,7 @@
 #include "native.h"
 #include "sa_engine.h"
 #include "sa_3ds.h"
+#include "route.h"
 
 #define ROOT "sdmc:/sa3ds"
 #define LOG_PATH ROOT "/game.log"
@@ -123,7 +124,7 @@ void port_stop(const char *what, const char *name, uint32_t number)
  * blue, green and red, by columns of 240 from the screen's bottom up, as the
  * screen is turned a quarter: so a BMP's rows, from the bottom, are the
  * framebuffer's rows */
-static void screenshot(void)
+void sa3ds_screenshot(void)
 {
     static const uint8_t head[54] = {
         'B', 'M', 0x36, 0x65, 0x04, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0,
@@ -306,7 +307,7 @@ void native_vsync(void)
         sa_3ds_audio_peak = 0;
     }
     if (shot_every && native_vsyncs >= shot_from && native_vsyncs % shot_every == 0) {
-        screenshot();
+        sa3ds_screenshot();
     }
 }
 
@@ -462,6 +463,7 @@ static void read_settings(void)
 {
     FILE *in = fopen(ROOT "/settings.txt", "r");
     char line[128], keys[96];
+    int route = 0;
 
     if (!in) {
         return;
@@ -495,6 +497,8 @@ static void read_settings(void)
             extern int sa3ds_drawing_thread;
 
             sa3ds_drawing_thread = n != 0;
+        } else if (sscanf(line, "route %d", &n) == 1) {
+            route = n != 0;
         } else if (sscanf(line, "keys %95s", keys) == 1) {
             /* a script of keys, as the PC's --keys plays one: the pad's
              * record from it in place of the console's buttons */
@@ -502,6 +506,13 @@ static void read_settings(void)
         }
     }
     fclose(in);
+    if (route && native_scripted) {
+        extern int sa3ds_drawing_thread, sa3ds_fps;
+
+        sa3ds_drawing_thread = 0;
+        sa3ds_fps = 30;
+        sa3ds_route_start();
+    }
 }
 
 int main(int argc, char **argv)

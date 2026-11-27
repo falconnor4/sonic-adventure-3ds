@@ -187,6 +187,19 @@ struct native_pad {
  * script of keys to play, and sets native_scripted */
 void native_pad_record(void *pad);
 void native_keys_open(const char *path);
+/* Optional route-learning input at a script's EOF. It returns another script
+ * line, or zero to finish. Null retains the ordinary script behavior. */
+extern int (*native_keys_more)(char *line, uint32_t bytes);
+#ifdef SA_3DS
+/* Copied observations only; no game pointer escapes the adapter. */
+struct native_route_observation {
+    int alive, game_mode, stage, act, character, mode;
+    uint32_t flags;
+    float position[3], view[16];
+};
+void sa1_route_observe(struct native_route_observation *out);
+#endif
+
 extern int native_scripted;
 /* read the program's own symbols, once. it returns 0 once they are read.
  * else it returns -1 for a file it can't read, and 1 for one with no symbol

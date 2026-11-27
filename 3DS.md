@@ -112,6 +112,7 @@ The SD card holds:
 | `shots N` or `shots N FROM` | write the top screen to `sa3ds/shots/` every N vsyncs, from vsync FROM if given. A `.txt` beside it identifies the available scene tick, step, camera and vertex hash; the BMP remains an asynchronous framebuffer grab |
 | `fps 30` | hold every frame at one picture (by default the game splits a frame into two pictures, 60 a second with its logic at 30, wherever the last frames show a split one fits) |
 | `profile 1` | enable detailed model, capture and GPU timing; off by default because the hot-path clock reads add CPU work. Coarse frame times, memory, load and audio diagnostics stay on |
+| `route 1` | pause at the key script's end to learn a route through `engine/tools/route3ds.py`; forces 30 FPS and drawing on the game thread; disable for performance replay |
 | `aa 0` | draw the top screen without its 2x1 supersampling (on by default) |
 | `thread 1` or `thread 0` | draw on a thread of its own on the New 3DS's third core, or on the game's thread (by default a console draws on the third core, with the sound mixing on the system core, and Azahar, which runs that core slowly, on the game's thread) |
 
@@ -153,6 +154,36 @@ frames warrant profiling [Sonic's animated trail copies](src/player/sonic.c).
 
 The short movement sample remains useful for comparing individual changes.
 It must not stand in for the full route, transitions, heavy actions or clear.
+
+### Recording a route
+
+Use a fresh isolated emulator SD/profile and a copied card. `--data` is its
+`sdmc/sa3ds` directory. Initialize it before launching, then set `route 1` and
+`keys sdmc:/sa3ds/route-seed.keys` in that profile's settings. The seed pauses
+at vsync 300. These commands inspect and extend a recording:
+
+```sh
+python3 engine/tools/route3ds.py --data PATH init
+python3 engine/tools/route3ds.py --data PATH observe
+python3 engine/tools/route3ds.py --data PATH step 120 --y -127
+python3 engine/tools/route3ds.py --data PATH step 2 --buttons 0x4 --y -127
+python3 engine/tools/route3ds.py --data PATH export ROUTE.keys
+```
+
+Durations count the game's original 59.94 Hz vsync ticks, not rendered frames.
+Each completed chunk pauses, saves the framebuffer and reports copied player,
+camera, stage and character state. Desktop input is unused. The controller
+preserves commands and their starting observations, rejects a new command
+while one is pending, and exports only completed chunks. `init --seed FILE`
+can resume an exported neutral-ended prefix in a fresh profile.
+
+Recordings and captures belong outside the checkout. For performance, replay
+with ordinary `keys ROUTE.keys`, `route 0` and the target's normal settings.
+Paused learning is not a timing result. A focused pad test covers ordinary
+EOF and continued press/release behavior (`gmake engine-test-pads`). A short
+stepped/exported prefix reached matching gameplay states with position
+variation below 0.0002 units; this does not establish pixel parity or a level
+clear. Full-route and whole-game acceptance remain open.
 
 ## What the target does
 

@@ -24,6 +24,7 @@
 #include "sa_engine.h"
 #include "sa_pc.h"
 #include "sa_3ds.h"
+#include "route.h"
 
 void native_log(const char *format, ...);
 void syBtExit(void) __attribute__((noreturn));
@@ -308,7 +309,7 @@ static void watchdog_main(void *unused)
     (void)unused;
     for (;;) {
         svcSleepThread(500000000LL);
-        if (native_vsyncs != seen) {
+        if (sa3ds_route_paused || native_vsyncs != seen) {
             seen = native_vsyncs;
             stalled = 0;
             continue;

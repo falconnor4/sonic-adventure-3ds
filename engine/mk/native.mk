@@ -716,3 +716,12 @@ engine-native-tools: $(call play_math_reference,$(PLAY_MATH_HOST))
 		echo "$$out" | tail -n 1
 	@$(call status,native,the slice's passes$(comma) its textures$(comma) its reads of the disc$(comma) the memory card$(comma) the threads and its symbols)
 .PHONY: engine-native-tools
+
+# Owner-data-free script/continued-input contract.
+build/engine/tests/pad-script: engine/tests/pad_script.c engine/native/pads.c engine/native/native.h $(ENGINE_CC)
+	$(Q)mkdir -p $(@D)
+	$(Q)$(CC) $(ENGINE_CFLAGS) -O2 -Iengine/native -o $@ engine/tests/pad_script.c engine/native/pads.c
+engine-test-pads: build/engine/tests/pad-script
+	$(Q)$<
+engine-test: engine-test-pads
+.PHONY: engine-test-pads
