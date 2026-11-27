@@ -1256,9 +1256,13 @@ int adapter_capture(const char *path)
             const uint8_t *words = body + offsetof(sa_cap_palettes, words);
 
             CHECK(head.size == sizeof(sa_cap_palettes));
+            const auto previous = latest;
             memcpy(&latest[0], words, sizeof latest[0]);
             memcpy(&latest[1], words + unlit * 4, sizeof latest[1]);
-            changed = changed || !shaded.empty();
+            /* This uniform-color check belongs to palettes_among_draws.
+             * palette_dependencies also emits versions within a picture,
+             * but changes other entries and uses lit/specular materials. */
+            changed = changed || (!shaded.empty() && latest != previous);
             versions++;
         } else if (head.kind == SA_CAP_PICTURE) {
             sa_cap_picture picture;

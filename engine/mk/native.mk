@@ -667,17 +667,33 @@ play: $(NATIVE)/play
 NATIVE_SA1_TEST_C := engine/tests/sa1.c engine/sa1/live.c engine/sa1/sprites.c engine/sa1/records.c \
 	engine/sa1/ninja.c engine/sa1/sound.c sdk/ninja/njkm.c
 NATIVE_SA1_TEST_OBJ := $(NATIVE_SA1_TEST_C:%.c=build/engine/tests/sa1-obj/%.o)
+# The fixture has SH-4-width pointers to its own statics as well as fixed
+# register addresses. Darwin's ordinary image starts above 4 GiB. An x86-64
+# image with a small page-zero keeps both below it; Apple Silicon runs this
+# one test under Rosetta, leaving the native game and other tests untouched.
+NATIVE_SA1_TEST_MATH := $(call play_math_reference,$(NATIVE_PLAY_MATH))
+ifneq ($(MACOS),)
+ifeq ($(NATIVE_WINDOWS),)
+NATIVE_SA1_TEST_ARCH := -arch x86_64
+NATIVE_SA1_TEST_LINK := -Wl,-pagezero_size,0x1000 -Wl,-no_pie
+NATIVE_SA1_TEST_MATH := build/engine/tests/sa1-obj/math.o
+$(NATIVE_SA1_TEST_MATH): engine/numeric/math.c engine/numeric/sh4_fpu_approx.h $(PLAY_MATH_DEPS) $(NATIVE_MK) $(ENGINE_CLANG)
+	$(Q)mkdir -p $(@D)
+	$(Q)$(NATIVE_CC) $(NATIVE_HOST_CFLAGS) $(NATIVE_SA1_TEST_ARCH) -O2 -c -o $@ $<
+endif
+endif
+$(NATIVE_SA1_TEST_OBJ): NATIVE_SA1_CFLAGS += $(NATIVE_SA1_TEST_ARCH)
 # The test's objects lie outside $(NATIVE), in one directory whatever the
 # request, so the directory keeps the request's record itself
-$(call record,build/engine/tests/sa1-obj/request.txt,$(NATIVE_REQUEST))
+$(call record,build/engine/tests/sa1-obj/request.txt,$(NATIVE_REQUEST) $(NATIVE_SA1_TEST_ARCH) $(NATIVE_SA1_TEST_LINK))
 $(NATIVE_SA1_TEST_OBJ): build/engine/tests/sa1-obj/%.o: %.c $(wildcard engine/sa1/*.h) $(wildcard engine/include/*.h) \
 		engine/native/native.h $(PLAY_MATH_HEADER) $(NATIVE_PRELUDE) engine/tools/marks.py engine/tools/refs.py \
 		$(NATIVE_MK) build/engine/tests/sa1-obj/request.txt
 	$(Q)mkdir -p $(@D)
 	$(Q)$(call native_ninja,-w)
 -include $(NATIVE_SA1_TEST_OBJ:.o=.d)
-build/engine/tests/sa1: $(NATIVE_SA1_TEST_OBJ) $(call play_math_reference,$(NATIVE_PLAY_MATH))
-	$(Q)$(NATIVE_CC) $(NATIVE_SA1_CFLAGS) -no-pie -o $@ $^ -lm
+build/engine/tests/sa1: $(NATIVE_SA1_TEST_OBJ) $(NATIVE_SA1_TEST_MATH)
+	$(Q)$(NATIVE_CC) $(NATIVE_SA1_CFLAGS) $(NATIVE_SA1_TEST_ARCH) $(or $(NATIVE_SA1_TEST_LINK),-no-pie) -o $@ $^ -lm
 engine-test: engine-sa1
 engine-sa1: build/engine/tests/sa1 build/engine/tests/pictures
 	$(Q)$< build/engine/tests/sa1.capture

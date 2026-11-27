@@ -6,6 +6,7 @@
  * the scene a land's load gives, and the sound calls.
  * it needs no disc. the test calls sa_present_live as src/draw/model.c, SA1's
  * layer, does. it defines the light, palette and colors the layer defines */
+#include <errno.h>
 #include <kamui.h>
 #include <math.h>
 #include <ninja.h>
@@ -49,6 +50,7 @@ void present_draw(struct task *task, void (*draw)(struct task *task))
 int frame_later_draws;
 Uint32 port_sprites_sent, port_draws_sent;
 Int port_wide_cover;
+Float port_wide_anchor;
 Int present_record(enum present_kind kind, const void *what, Int count, Int a,
                    Float pri, Uint32 attr)
 {
@@ -442,19 +444,35 @@ static void reset(void)
     xmtrx[14] = 10.0F;
 }
 
+/* Reserve exactly the registers' addresses without replacing another mapping.
+ * macOS has no MAP_FIXED_NOREPLACE: an ordinary hint is safe, provided the
+ * returned address is checked before the test touches any register. */
+static int map_registers(uintptr_t address, size_t bytes)
+{
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_FIXED_NOREPLACE
+    flags |= MAP_FIXED_NOREPLACE;
+#endif
+    void *memory = mmap((void *)address, bytes, PROT_READ | PROT_WRITE,
+                        flags, -1, 0);
+    if (memory == MAP_FAILED) {
+        return 0;
+    }
+    if (memory != (void *)address) {
+        munmap(memory, bytes);
+        errno = EADDRNOTAVAIL;
+        return 0;
+    }
+    return 1;
+}
+
 static void setup(void)
 {
     /* njkm.c writes the store queue area, and QACR0 and QACR1 among the SH-4's
      * control registers. records.c reads the fog from the PVR's registers */
-    if (mmap((void *)0xe0000000UL, 0x4000000, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
-             0) == MAP_FAILED ||
-        mmap((void *)0xff000000UL, 0x10000, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
-             0) == MAP_FAILED ||
-        mmap((void *)0xa05f8000UL, 0x1000, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
-             0) == MAP_FAILED) {
+    if (!map_registers(0xe0000000UL, 0x4000000) ||
+        !map_registers(0xff000000UL, 0x10000) ||
+        !map_registers(0xa05f8000UL, 0x1000)) {
         perror("the test's registers");
         exit(2);
     }
