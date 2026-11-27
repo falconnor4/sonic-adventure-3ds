@@ -187,6 +187,9 @@ void native_capture_open(const char *path)
 #define TABLE_GONE UINT64_MAX
 struct table {
     uint64_t keys[TABLE_SLOTS];
+    /* One bit per live slot keeps aging from reading the empty slots. The
+     * bits are visited in slot order, preserving the capture's free order. */
+    uint32_t occupied[TABLE_SLOTS / 32];
     uint32_t ids[TABLE_SLOTS];
     uint32_t used[TABLE_SLOTS]; /* the picture that last named it */
     /* how many parts of the act's scene read it now: it stays while one does.
@@ -213,6 +216,7 @@ static void table_forget(struct table *table, uint32_t slot)
         emit(SA_CAP_FREE, &life, sizeof life, NULL, 0);
     }
     table->keys[slot] = TABLE_GONE;
+    table->occupied[slot / 32] &= ~(1U << (slot % 32));
     table->live--;
 }
 
@@ -240,6 +244,7 @@ static void table_tidy(struct table *table)
         used[live++] = table->used[i];
     }
     memset(table->keys, 0, sizeof table->keys);
+    memset(table->occupied, 0, sizeof table->occupied);
     memset(table->holds, 0, sizeof table->holds);
     for (uint32_t i = 0; i < live; i++) {
         uint32_t slot = table_home(keys[i]);
@@ -248,6 +253,7 @@ static void table_tidy(struct table *table)
             slot = (slot + 1) % TABLE_SLOTS;
         }
         table->keys[slot] = keys[i];
+        table->occupied[slot / 32] |= 1U << (slot % 32);
         table->ids[slot] = ids[i];
         table->holds[slot] = holds[i];
         table->used[slot] = used[i];
@@ -288,6 +294,7 @@ static int table_name(struct table *table, uint64_t key, uint32_t *id)
         slot = table_find(table, key);
     }
     table->keys[slot] = key;
+    table->occupied[slot / 32] |= 1U << (slot % 32);
     table->ids[slot] = *id = table->next++;
     table->used[slot] = picture_number;
     table->taken++;
@@ -301,10 +308,17 @@ static int table_name(struct table *table, uint64_t key, uint32_t *id)
  * the act's scene reads */
 static void table_age(struct table *table, uint32_t keep)
 {
-    for (uint32_t i = 0; i < TABLE_SLOTS; i++) {
-        if (table->keys[i] != 0 && table->keys[i] != TABLE_GONE &&
-            table->holds[i] == 0 && picture_number - table->used[i] > keep) {
-            table_forget(table, i);
+    for (uint32_t word = 0; word < TABLE_SLOTS / 32; word++) {
+        uint32_t bits = table->occupied[word];
+
+        while (bits) {
+            uint32_t i = word * 32 + (uint32_t)__builtin_ctz(bits);
+
+            bits &= bits - 1;
+            if (table->holds[i] == 0 &&
+                picture_number - table->used[i] > keep) {
+                table_forget(table, i);
+            }
         }
     }
 }

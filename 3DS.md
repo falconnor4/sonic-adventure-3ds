@@ -218,6 +218,12 @@ screen (its rings, lives and time, a boss's gauge, Knuckles' radar), goes to
 the bottom screen at 1.6 times its size, over a blue gradient that stands
 there in every mode; the rest of the 2D, a tally's or a menu's, stays on top.
 
+The adapter tracks occupied resource slots in a bitmap, so aging reads only
+live entries instead of all table keys. It keeps ascending slot order and
+the same retention rules, including scene-held resources. The bitmaps cost
+10 KiB with the 3DS table sizes; the adapter regression's captured bytes
+are unchanged.
+
 Triangle submission keeps citro3d's state and uniform updates, then copies
 its fixed array-draw command packet in one block instead of making eleven
 small command writes. The first draw of each framebuffer uses
