@@ -12,7 +12,9 @@ extern "C" {
 
 /* the engine's stores: a picture's draws and payloads, the live resources,
  * and the events, which hold a retirement for each */
-#define SA_3DS_ARENA (3U << 20)
+/* the arena: the stages' busiest picture took 74 KB (Sky Deck, Azahar); 3 MB
+ * of an Old 3DS's 64 held far more than any picture asks */
+#define SA_3DS_ARENA (512U << 10)
 #define SA_3DS_RESOURCES 8192U
 #define SA_3DS_EVENTS (SA_3DS_RESOURCES + 64U)
 

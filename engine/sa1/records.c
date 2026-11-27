@@ -28,7 +28,7 @@
 uint64_t sa3ds_ticks_capture[4];
 /* within the models': the state and the matrix, the part, the model's draw,
  * and shape_of */
-uint64_t sa3ds_ticks_model_parts[4];
+uint64_t sa3ds_ticks_model_parts[8];
 #define CAPTURE_TICK() sa3ds_profile_tick()
 #endif
 
@@ -87,6 +87,7 @@ static uint32_t picture_draws, picture_lost, picture_unowned;
 /* the open picture's number among those begun, and how many drawers' things
  * its draws have named, for nth_of */
 static uint32_t picture_names, names_held;
+static uint32_t names_most; /* the most one picture named */
 static int picture_open;
 /* where the open picture's record lies, and the views its draws were made
  * under, in the order met. a view's id is its place from 1. views_placed
@@ -191,7 +192,14 @@ void native_capture_open(const char *path)
  * taken counts the slots named or GONE, which table_name keeps under
  * TABLE_SLOTS / 2. live counts the names held now, and most the most held at
  * once. named is the key last named, as the table holds it */
+#ifdef SA_3DS
+/* the 3DS's: the stages' busiest table held 1388 names at once (Ice Cap's
+ * meshes, Azahar) of the 4096 a tidy keeps it under, and five tables of
+ * 65536 slots took 5.9 MB of an Old 3DS's 64 */
+#define TABLE_SLOTS (1U << 14)
+#else
 #define TABLE_SLOTS (1U << 16)
+#endif
 #define TABLE_GONE UINT64_MAX
 struct table {
     uint64_t keys[TABLE_SLOTS];
@@ -1143,7 +1151,8 @@ static void snap_palettes(void)
     _Static_assert(sizeof palettes_words == sizeof sa1_live_colors,
                    "the capture's palettes aren't the layer's");
     memcpy(palettes_words, sa1_live_colors, sizeof palettes_words);
-    if (palettes_id < 0 || memcmp(last, palettes_words, sizeof last) != 0) {
+    if (palettes_id < 0 ||
+        !words_same(last, palettes_words, sizeof last / sizeof last[0])) {
         uint32_t id = (uint32_t)++palettes_id;
         /* sa_cap_palettes' head and id, which its words follow */
         uint8_t record[offsetof(sa_cap_palettes, words)];
@@ -1176,6 +1185,8 @@ static void palettes_drawn(uint32_t palette, int32_t points, int specular)
                      : points > SA_CAP_UNLIT_OFFSETS ? SA_CAP_UNLIT_OFFSETS
                                                      : (size_t)points;
 
+    _Static_assert(sizeof sa1_live_colors[0] == 4,
+                   "the layer's colors aren't words");
     if (!words_same(&palettes_words[from], &sa1_live_colors[from],
                      (specular ? 2 : 1) * PALETTE_WORDS) ||
         !words_same(&palettes_words[unlit], &sa1_live_colors[unlit],
@@ -1510,7 +1521,13 @@ static uint32_t shape_of(const NJS_MODEL *model)
  * one's nth. a slot is the open picture's where its picture equals
  * picture_names. begin_picture steps picture_names, so no slot is cleared.
  * every draw no task owns counts as one drawer's */
+#ifdef SA_3DS
+/* the 3DS's: the stages' busiest picture named 307 (Sky Deck, Azahar) of the
+ * 4096 these hold, where 1 << 17 took 2 MB of an Old 3DS's 64 */
+#define NAME_SLOTS (1U << 13)
+#else
 #define NAME_SLOTS (1U << 17)
+#endif
 static struct {
     uint64_t name; /* the drawer's instance, then the thing */
     uint32_t picture, count;
@@ -1536,6 +1553,7 @@ static int nth_of(uint32_t instance, uint32_t thing, uint32_t *nth)
             return 0;
         }
         names_held++;
+        names_most = names_held > names_most ? names_held : names_most;
         names[slot].name = name;
         names[slot].picture = picture_names;
         names[slot].count = 0;
@@ -1858,7 +1876,13 @@ static int model_draw(const NJS_MODEL *model, uint8_t mode,
  * never reaches a reader, and moves no hold. a reader copies shades and
  * materials as parts and lists are given. so they go as any name does. a
  * material named again finds its list by materials_of's key */
+#ifdef SA_3DS
+/* under a quarter of the 3DS's TABLE_SLOTS: the stages measured held at most
+ * 381 parts (Emerald Coast, Azahar) */
+#define SCENE_PARTS 4095
+#else
 #define SCENE_PARTS 8192
+#endif
 _Static_assert(SCENE_PARTS < TABLE_SLOTS / 4 && SCENE_PARTS <= UINT16_MAX,
                "the scene's parts outgrow what a table holds for them");
 struct part {
@@ -1873,6 +1897,7 @@ struct part {
 static struct part parts[SCENE_PARTS];
 static uint32_t part_heads[SCENE_PARTS]; /* a chain's first part, from 1 */
 static uint32_t part_count;
+static uint32_t parts_most; /* the most an act's scene held */
 static uint32_t parts_drawn[SCENE_PARTS]; /* in the open picture, from 0 */
 static uint32_t parts_drawn_count;
 /* TRUE from native_land_loaded's scene until native_land_released, and that
@@ -1892,6 +1917,7 @@ static struct part *part_drawn(const NJS_MODEL *model, const float world[12])
 {
     struct part *found = NULL;
     double least = 0;
+    int measured = FALSE;
 
     if (!scene_task || sa1_step_task != scene_task) {
         return NULL;
@@ -1904,14 +1930,44 @@ static struct part *part_drawn(const NJS_MODEL *model, const float world[12])
         if (part->model != model) {
             continue;
         }
-        for (int i = 0; i < 12; i++) {
+        if (!found) {
+            found = part;
+            continue;
+        }
+        /* a model with one part needs no distance. when another part shares
+         * it, measure the first in the same order as every later candidate */
+        if (!measured) {
+            for (int i = 0; i < 12; i++) {
+                double d = (double)found->world[i] - world[i];
+
+                least += d * d;
+            }
+            measured = TRUE;
+            if (least == 0) {
+                break; /* none stands nearer than where it stands */
+            }
+        }
+        /* one squared component is already a lower bound on the whole
+         * distance. repeated land entries usually differ along x, so reject
+         * those before counting the rotation's first three components */
+        double along_x = (double)part->world[3] - world[3];
+
+        if (along_x * along_x >= least) {
+            continue;
+        }
+        /* a sum of squares only grows, so a part that already stands as far
+         * as the nearest found can't take its place, and stops counting */
+        for (int i = 0; i < 12 && apart < least; i++) {
             double d = (double)part->world[i] - world[i];
 
             apart += d * d;
         }
-        if (!found || apart < least) {
+        if (apart < least) {
             found = part;
             least = apart;
+            if (least == 0) {
+                break; /* none stands nearer than where it stands */
+            }
         }
     }
     if (found) {
@@ -1995,6 +2051,9 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
     uint64_t t0 = CAPTURE_TICK(), t1, t2, t3;
 #endif
     struct draw_state state = state_now(header, attrs);
+#ifdef SA_3DS
+    uint64_t tp = CAPTURE_TICK();
+#endif
 
     if (mode == SA_SHADE_PALETTE) {
         /* specular as model_draw finds it, by the first meshset's material,
@@ -2012,7 +2071,16 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
                        first->specular.color != 0;
         }
         palettes_drawn(state.palette, model->nbPoint, specular);
+#ifdef SA_3DS
+        sa3ds_ticks_model_parts[7]++;
+#endif
     }
+#ifdef SA_3DS
+    uint64_t tw = CAPTURE_TICK();
+    sa3ds_ticks_model_parts[4] += tp - t0;
+    sa3ds_ticks_model_parts[5] += tw - tp;
+    sa3ds_ticks_model_parts[6]++;
+#endif
     to_world(draw.object_to_world);
 #ifdef SA_3DS
     t1 = CAPTURE_TICK();
@@ -2134,6 +2202,13 @@ static void part_give(const NJS_MODEL *model, const struct draw_state *state,
 
     if (part_count == SCENE_PARTS ||
         !model_draw(model, SA_SHADE_PALETTE, state, &draw, &reads)) {
+        static int told;
+
+        if (part_count == SCENE_PARTS && !told) {
+            told = 1;
+            fprintf(stderr, "sa1: the act's scene is full at %u parts: "
+                            "SCENE_PARTS needs more room\n", SCENE_PARTS);
+        }
         (*lost)++;
         return;
     }
@@ -2148,6 +2223,7 @@ static void part_give(const NJS_MODEL *model, const struct draw_state *state,
     part->reads.mesh = table_hold(&meshes, reads.mesh);
     part->reads.list = table_hold(&lists, reads.list);
     part_heads[home] = ++part_count;
+    parts_most = part_count > parts_most ? part_count : parts_most;
     emit(SA_REC_DRAW, &draw, sizeof draw, NULL, 0);
 }
 
@@ -3092,6 +3168,10 @@ void sa1_names_report(void)
             "sa1: the adapter's tasks took at most %u slots of %u, and a "
             "picture's records at most %zu bytes\n",
             serial_most, TASK_SLOTS, records_most);
+    fprintf(stderr, "sa1: the act's scene held at most %u parts of %u\n",
+            parts_most, SCENE_PARTS);
+    fprintf(stderr, "sa1: a picture named at most %u drawers' things of %u\n",
+            names_most, NAME_SLOTS / 2);
     fprintf(stderr,
             "sa1: the adapter left out %u records as more than a record "
             "holds, a mesh's or a list's once for each draw or part of a "
