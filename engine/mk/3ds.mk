@@ -320,7 +320,7 @@ $(3DS_DIR)/obj/stubs.o: $(3DS_DIR)/stubs.c
 3DS_ELF   := $(3DS_DIR)/sa3ds.elf
 3DS_IMAGE := $(3DS_DIR)/sa3ds.3dsx
 3DS_ROMFS := $(3DS_DIR)/romfs
-3DS_WRAPS := $(NATIVE_WRAPS)
+3DS_WRAPS := $(NATIVE_WRAPS) C3D_UpdateUniforms
 3DS_ALL_OBJ := $(3DS_LINK_OBJ) $(3DS_DIR)/obj/stubs.o
 $(3DS_ELF): $(3DS_ALL_OBJ) $(3DS_DIR)/sa3ds.ld $(3DS_DIR)/names.txt
 	@$(call status,link,$@)

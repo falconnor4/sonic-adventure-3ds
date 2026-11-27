@@ -225,6 +225,15 @@ small command writes. The first draw of each framebuffer uses
 mismatch keeps that draw list on the ordinary path. This uses citro3d's
 exported internal `C3Di_UpdateContext` entry point. Draw order, vertex data,
 textures, depth and blending remain under the same rules.
+
+Inside a batch list, placement and eye changes still flush uniforms through
+citro3d. Batches that change neither can omit its two uniform-table scans,
+after the first ordinary draw has synchronized shader constants. Shader
+reload/restore flags force the normal path. The first proposed omission is
+checked against the installed library and a nonempty update disables it for
+that shader. This depends on the dirty-flag contract in
+[citro3d 1.7.1's uniform updater](https://github.com/devkitPro/citro3d/blob/v1.7.1/source/uniforms.c).
+New uniform writes in the batch loop must also mark its uniforms changed.
 The top screen is supersampled 2x1 for antialiasing. Where the last frames
 show a split one fits, the game's 30 frames a second each split into two
 pictures, 60 a second with the logic still at 30.

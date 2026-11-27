@@ -76,6 +76,7 @@ extern "C" int sa3ds_antialias, sa3ds_fps;
 /* State binding remains citro3d's; only the fixed array-draw packet is
  * copied as one block after the first ordinary draw of a framebuffer. */
 extern "C" void C3Di_UpdateContext(void);
+extern "C" int sa3ds_uniforms_unchanged;
 
 namespace {
 
@@ -645,7 +646,8 @@ uint64_t batch_counts[5];
  * packet before enabling this path. No framebuffer changes within
  * draw_batches, so its DrawUsed flag stays set by that first draw.
  * State and uniform updates still run before every subsequent packet. */
-void draw_triangles(uint32_t *packet, bool &ready, uint32_t first, uint32_t count)
+void draw_triangles(uint32_t *packet, bool &ready, uint32_t first, uint32_t count,
+                    bool uniforms_changed)
 {
     packet[6] = count;
     packet[8] = first;
@@ -661,7 +663,9 @@ void draw_triangles(uint32_t *packet, bool &ready, uint32_t first, uint32_t coun
         }
         return;
     }
+    sa3ds_uniforms_unchanged = !uniforms_changed;
     C3Di_UpdateContext();
+    sa3ds_uniforms_unchanged = 0;
     GPUCMD_AddRawCommands(packet, 22);
 }
 
@@ -698,14 +702,17 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             continue;
         }
 
+        bool uniforms_changed = false;
         if (world != placed_world) {
             set_place(b, world != 0);
             placed_world = world;
+            uniforms_changed = true;
         }
         if (shift != shown) {
             C3D_FVUnifSet(GPU_VERTEX_SHADER, b.eye_uniform, shift, STEREO_CONVERGENCE,
                           0.0F, 0.0F);
             shown = shift;
+            uniforms_changed = true;
         }
         bool textured = s.texture != 0 && s.texture <= b.textures.size() &&
                         b.textures[s.texture - 1].live;
@@ -758,7 +765,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             dropped_batches += (uint32_t)(&placed.back() - &p) + 1;
             return;
         }
-        draw_triangles(packet, packet_ready, p.first, p.count);
+        draw_triangles(packet, packet_ready, p.first, p.count, uniforms_changed);
         batch_counts[0]++;
     }
 }
