@@ -258,6 +258,17 @@ guard. Each unproved position or UV span still takes its original checks;
 only batches with both proofs omit the triangle scan. Both proofs share
 existing ARM mesh-view padding and change no vertex values.
 
+Opaque meshsets allocate their final corner span once and fill it directly,
+rather than append a temporary three-corner array for every triangle. Blended
+triangles retain their original sort path. A before/after synthetic comparison
+of mixed meshsets, shading modes, absent normals, incomplete corner groups
+and repeated cached draws produced identical vertex and batch bytes. The
+focused scene and replay checks and the native image build passed. In the
+same Emerald Coast Old-mode Azahar sample (268 MHz, 64 MiB, detailed profiling
+off), scene processing fell from 7.75 to 7.33 ms per original tick and total
+time from 26.68 to 26.26 ms, about 18.7 to 19.0 rendered FPS. This is an
+emulator sample, not a full-route or physical Old 3DS result.
+
 Triangle submission keeps citro3d's state and uniform updates, then copies
 its fixed array-draw command packet in one block instead of making eleven
 small command writes. The first draw of each framebuffer uses

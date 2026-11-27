@@ -852,7 +852,7 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         state.depth_write = shade.flags & SA_SHADE_NO_DEPTH_WRITE ? 0 : 1;
         state.cull = mat.flags & SA_MAT_CULL ? 1 : 0;
         uint32_t alpha = static_cast<uint32_t>(mat.alpha) << 24;
-        Vertex tri[3];
+        Vertex blended_corners[3];
 
         /* an opaque meshset's triangles share its state, so they join one
          * batch as add would join them a triangle at a time: the last batch
@@ -869,8 +869,17 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
             batches_.push_back(fresh);
         }
         uint32_t run_first = static_cast<uint32_t>(vertices_.size());
+        const uint32_t corner_count = head.corners - head.corners % 3;
 
+        /* Opaque corners already have their final order. Make their whole
+         * span once and fill it in place, rather than copy and append each
+         * triangle through a temporary array. Blends still go to the sort. */
+        if (!blended) {
+            vertices_.resize(vertices_.size() + corner_count);
+        }
         for (uint32_t c = 0; c + 2 < head.corners; c += 3) {
+            Vertex *tri = blended ? blended_corners : vertices_.data() + run_first + c;
+
             for (int k = 0; k < 3; k++) {
                 uint32_t i = corners[c + k];
                 Vertex &out = tri[k];
@@ -938,11 +947,11 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                                     3.0F,
                                 false};
                 blend_list_.push_back(t);
-            } else {
-                vertices_.insert(vertices_.end(), tri, tri + 3);
-                batches_.back().count += 3;
             }
             triangle_count_++;
+        }
+        if (!blended && corner_count != 0) {
+            batches_.back().count += corner_count;
         }
         if (key != 0 && !blended && vertices_.size() > run_first) {
             runs_.push_back(Run{state, run_first,
