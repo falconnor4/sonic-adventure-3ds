@@ -2852,6 +2852,65 @@ static void names_at_the_bound(void)
     CHECK(end.draws == NAMES_MOST && end.lost == 1);
 }
 
+/* Visible-only capture preserves names after a hidden call and still gives
+ * an all-hidden picture its boundaries, without making unused resources. */
+static void filtered_draws(struct task *task)
+{
+    (void)task;
+    xmtrx[14] = -100.0F;
+    draw_model(&model);
+    xmtrx[14] = 10.0F;
+    draw_model(&model);
+    draw_model(&model);
+}
+
+static void visible_capture(void)
+{
+    static void *task[TASK_POINTERS];
+    static NJS_POINT3 hidden_points[4] = {
+        {-13, -13, 0}, {13, -13, 0}, {-13, 13, 0}, {13, 13, 0}};
+    static NJS_MODEL hidden;
+    sa_draw before[3], after[2];
+    sa_cap_end end;
+    int pictures, meshes, lists, draws;
+
+    __wrap_frame_wait();
+    read_file();
+    pictures = records_after(SA_CAP_PICTURE, SA_CAP_HEAD);
+    reset();
+    native_task_step((struct task *)task, filtered_draws);
+    __wrap_frame_wait();
+    native_capture_visible_only(1);
+    reset();
+    native_task_step((struct task *)task, filtered_draws);
+    __wrap_frame_wait();
+    read_file();
+    CHECK(draws_between(SA_CAP_PICTURE, pictures, SA_CAP_END, before, 3) == 3);
+    CHECK(draws_between(SA_CAP_PICTURE, pictures + 1, SA_CAP_END, after, 2) == 2);
+    CHECK(before[0].flags & SA_DRAW_OUT);
+    CHECK(before[1].nth == 1 && before[2].nth == 2);
+    CHECK(memcmp(&before[1], &after[0], sizeof after[0]) == 0);
+    CHECK(memcmp(&before[2], &after[1], sizeof after[1]) == 0);
+
+    meshes = records_after(SA_CAP_MESH, SA_CAP_HEAD);
+    lists = records_after(SA_CAP_MATERIALS, SA_CAP_HEAD);
+    draws = records_after(SA_REC_DRAW, SA_CAP_HEAD);
+    hidden = model;
+    hidden.points = hidden_points;
+    reset();
+    xmtrx[14] = -100.0F;
+    draw_model(&hidden);
+    __wrap_frame_wait();
+    read_file();
+    CHECK(records_after(SA_CAP_PICTURE, SA_CAP_HEAD) == pictures + 3);
+    CHECK(records_after(SA_CAP_MESH, SA_CAP_HEAD) == meshes);
+    CHECK(records_after(SA_CAP_MATERIALS, SA_CAP_HEAD) == lists);
+    CHECK(records_after(SA_REC_DRAW, SA_CAP_HEAD) == draws);
+    memcpy(&end, record(SA_CAP_END, records_after(SA_CAP_END, SA_CAP_HEAD) - 1), sizeof end);
+    CHECK(end.draws == 0 && end.lost == 0);
+    native_capture_visible_only(0);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -2893,5 +2952,6 @@ int main(int argc, char **argv)
     multi_unit();
     readout_band();
     names_at_the_bound();
+    visible_capture();
     return 0;
 }

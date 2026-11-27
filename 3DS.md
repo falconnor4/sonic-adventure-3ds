@@ -218,6 +218,14 @@ screen (its rings, lives and time, a boss's gauge, Knuckles' radar), goes to
 the bottom screen at 1.6 times its size, over a blue gradient that stands
 there in every mode; the rest of the 2D, a tally's or a menu's, stays on top.
 
+The 3DS front end opts into current-picture-only capture: calls already
+flagged `SA_DRAW_OUT` keep their picture boundaries, part matching and
+instance/thing/nth bookkeeping, but prepare no mesh, material, shade or
+palette records. The backend already discarded those calls. Full capture
+remains the default for PC clients and interpolated worlds, which may need
+hidden objects. The regression compares visible records after hidden calls
+byte for byte and checks an all-hidden picture.
+
 The adapter tracks occupied resource slots in a bitmap, so aging reads only
 live entries instead of all table keys. It keeps ascending slot order and
 the same retention rules, including scene-held resources. The bitmaps cost

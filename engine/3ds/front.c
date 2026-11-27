@@ -434,6 +434,9 @@ void native_play_open(const char *disc, int recorded)
         open_drawing();
     }
     open_watchdog();
+    /* The 3DS backend renders this picture directly and skips SA_DRAW_OUT;
+     * it has no interpolated world that could need a hidden model. */
+    native_capture_visible_only(1);
     native_picture_sink = give_picture;
     native_pace = wait_vsync;
     /* a script of keys gives the pad in place of the buttons */

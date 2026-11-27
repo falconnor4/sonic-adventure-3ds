@@ -65,6 +65,13 @@ static size_t records_used, records_room, records_most;
 static uint32_t records_refused;
 static FILE *capture;
 static int recording;
+/* A current-picture-only sink can omit draws it would discard anyway. */
+static int visible_only;
+
+void native_capture_visible_only(int on)
+{
+    visible_only = on != 0;
+}
 
 /* the bytes that follow an sa_cap_mesh in its record: a model as
  * SA_MESH_NINJA_INLINE lays it out. MESH_SETS is the most meshsets they hold,
@@ -1757,6 +1764,22 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
     }
     if (!picture_open) {
         begin_picture();
+    }
+    if (visible_only && (flags & SA_DRAW_OUT)) {
+        /* Keep the picture even when every model is out. Keep the hidden
+         * call's part matching and naming too, so later visible draws have
+         * the same instance/thing/nth. No consumer of this mode needs the
+         * hidden call's mesh, materials, shade or palette snapshot. */
+        float world[12];
+        uint32_t owner, nth;
+
+        to_world(world);
+        part = part_drawn(model, world);
+        owner = instance();
+        if (!part && !nth_of(owner, shape_of(model), &nth)) {
+            picture_lost++;
+        }
+        return;
     }
 #ifdef SA_3DS
     uint64_t t0 = CAPTURE_TICK(), t1, t2, t3;

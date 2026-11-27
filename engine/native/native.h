@@ -168,6 +168,10 @@ struct sa1_figures {
 extern struct sa1_figures sa1_figures;
 /* write the pictures of the run's stage to path, as sa_capture.h's records */
 void native_capture_open(const char *path);
+/* Omit SA_DRAW_OUT resource preparation for a sink that draws only the current
+ * picture. Such a sink must not interpolate hidden objects into later pictures.
+ * Full capture is the default; picture boundaries and later draw names stay. */
+void native_capture_visible_only(int on);
 /* the head of the game's record of a pad, Shinobi's PDS_PERIPHERAL */
 struct native_pad {
     uint32_t id, support, on, off, press, release;
