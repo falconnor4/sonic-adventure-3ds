@@ -1,10 +1,10 @@
 /* the compatible math, fast. math.c is the reference, written to be read.
  * a program that plays links this file in math.c's place for the same bits.
- * six operations get a fast body in both of math.c's builds, and the
- * reference's take ref_ names. a body passes the reference any operand it
- * doesn't handle, so a NaN's form stays in math.c alone.
+ * seven operations get a fast body in both of math.c's builds, and the
+ * reference's take ref_ names. most bodies pass the reference operands
+ * they don't handle. FTRC handles every binary32 operand with integer words.
  *
- * nothing here hangs on the FPU's mode. FIPR, FTRV, FMAC and the console's
+ * nothing here hangs on the FPU's mode. FTRC, FIPR, FTRV, FMAC and the console's
  * FSRRA are integers, and FSCA is a table. FSQRT and the default build's FSRRA
  * take only a first guess from the FPU's sqrtf and divide. integers decide
  * the answer, so a mode, or an FPU with no double, moves no bit. the integers
@@ -12,6 +12,7 @@
  * the console's array works in 32 bits */
 #include "play_math.h"
 
+#define sa_ftrc ref_ftrc
 #define sa_fsqrt ref_fsqrt
 #define sa_fmac ref_fmac
 #define sa_fipr ref_fipr
@@ -19,6 +20,7 @@
 #define sa_fsca ref_fsca
 #define sa_fsrra ref_fsrra
 #include "math.c"
+#undef sa_ftrc
 #undef sa_fsqrt
 #undef sa_fmac
 #undef sa_fipr
@@ -75,6 +77,30 @@ static inline void native_ftrv(const float m[16], const float v[4], float out[4]
 static inline int is_normal(uint32_t bits)
 {
     return (bits & MAGNITUDE) - 0x00800000U < 0x7f000000U;
+}
+
+/* Truncate a binary32 directly in 32-bit words. Below one every operand
+ * truncates to zero, including either build's subnormals. At and above
+ * 2^31 the sign and NaN bits decide the reference's saturated result.
+ * Between those bounds the hidden bit and a shift give the whole part.
+ * No host float operation or rounding mode participates. */
+int32_t sa_ftrc(float a)
+{
+    uint32_t bits = bits_of(a);
+    uint32_t magnitude = bits & MAGNITUDE;
+
+    if (magnitude < 0x3f800000U) {
+        return 0;
+    }
+    if (magnitude >= 0x4f000000U) {
+        return (bits & SIGN) || magnitude > 0x7f800000U ? INT32_MIN : INT32_MAX;
+    }
+    /* Align the hidden bit at bit 31, then shift the whole mantissa
+     * right. The guarded exponent makes the shift lie in [1,31]. */
+    uint32_t shift = 158 - (magnitude >> 23);
+    uint32_t whole = ((bits << 8) | SIGN) >> shift;
+
+    return bits & SIGN ? -(int32_t)whole : (int32_t)whole;
 }
 
 static inline uint32_t word_at(const float *at)

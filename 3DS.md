@@ -303,6 +303,16 @@ Play math (`engine/numeric/`) keeps the SH-4's bits but for FIPR and FTRV,
 which the 3DS build (`SA_NUMERIC_NATIVE`) computes with the VFP's own
 arithmetic: their exact forms took about a third of the ARM11's time in play.
 
+The FTRC fast path truncates binary32 operands with 32-bit integer words
+and one guarded mantissa shift. Its saturation and NaN rules match the
+retained reference, with no host float arithmetic. `gmake engine-test-ftrc`
+compares 4,022,528 inputs per numeric build across four rounding modes. An
+Old-mode ARM probe matched another 824,576 cases with flush-to-zero on/off;
+its two-million-call sample fell from 66,000,356 to 47,750,356 emulated ticks
+(about 28%). The native image build and Emerald Coast sample passed, but
+whole-frame time remained about 26.2 ms per original tick (19 rendered FPS).
+The conversion benchmark is not a whole-game speedup or hardware result.
+
 Sound is the PC's AICA engine, `engine/pc/sound.cpp`, rendered on a thread of
 its own into the DSP's buffers: on the system core where the drawing takes the
 third, else on the third. Music and voices stream from the RomFS through a
