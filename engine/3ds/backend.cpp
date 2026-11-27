@@ -99,7 +99,11 @@ constexpr int AA_SCALE = 2;
 constexpr uint32_t AA_DISPLAY_FLAGS =
     (DISPLAY_FLAGS & ~GX_TRANSFER_SCALING(3)) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_X);
 /* the corners a picture may send the GPU */
-constexpr uint32_t MOST_CORNERS = 3U << 15;
+/* the corners a frame may place: an Old 3DS's 64 MB takes less room. the
+ * stages' busiest picture held 43269 vertices (Emerald Coast, Azahar) */
+constexpr uint32_t MOST_CORNERS_NEW = 3U << 15;
+constexpr uint32_t MOST_CORNERS_OLD = 1U << 16;
+uint32_t most_corners = MOST_CORNERS_NEW;
 constexpr uint32_t NO_VIEW = UINT32_MAX;
 /* the most materials a draw's list may hold */
 constexpr uint32_t MOST_MATERIALS = 4096;
@@ -167,7 +171,7 @@ struct Backend {
     shaderProgram_s program;
     C3D_AttrInfo attributes;
     C3D_BufInfo buffers;
-    Corner *corners = nullptr; /* MOST_CORNERS of them, in linear memory */
+    Corner *corners = nullptr; /* most_corners of them, in linear memory */
     std::vector<Resource> resources;
     /* textures by index - 1, and the indices free for reuse. a texture
      * released goes once the GPU's last picture is drawn */
@@ -679,6 +683,9 @@ inline void place_bottom(const pc::Vertex &v, bool right, bool lower, Corner &ou
  * most, and drops the batches past it, which shows as a frame's missing
  * geometry and not a stop */
 constexpr uint32_t CMDBUF_BYTES = C3D_DEFAULT_CMDBUF_SIZE * 12;
+/* an Old 3DS's: the stages' frames took at most 13% of CMDBUF_BYTES with the
+ * slider down (Azahar), some 800 KB with both eyes, 64% of this */
+constexpr uint32_t CMDBUF_BYTES_OLD = C3D_DEFAULT_CMDBUF_SIZE * 5;
 constexpr float CMDBUF_FULL = 0.95F;
 uint32_t dropped_batches;
 float cmdbuf_peak;
@@ -853,7 +860,7 @@ uint32_t backdrop(Backend &b, uint32_t at)
 {
     static const int order[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
 
-    if (at + 6 > MOST_CORNERS) {
+    if (at + 6 > most_corners) {
         return at;
     }
     for (int k = 0; k < 6; k++) {
@@ -929,7 +936,7 @@ void render(Backend &b)
     for (const pc::Batch &batch : batches) {
         bool screen = (batch.state.flags & pc::BATCH_SCREEN) != 0;
 
-        if (sent + batch.count > MOST_CORNERS) {
+        if (sent + batch.count > most_corners) {
             break;
         }
         if (screen && play && (batch.state.flags & pc::BATCH_SPRITE_2D)) {
@@ -1034,7 +1041,8 @@ sa_result sa::backend_create(sa_engine &engine)
     /* most of a picture's points stand as the last picture's did, the
      * stage's own above all: the scene gives those its corners again */
     b->scene.reuse(true);
-    if (!C3D_Init(CMDBUF_BYTES)) {
+    most_corners = sa3ds_has_core2 ? MOST_CORNERS_NEW : MOST_CORNERS_OLD;
+    if (!C3D_Init(sa3ds_has_core2 ? CMDBUF_BYTES : CMDBUF_BYTES_OLD)) {
         return SA_ERR_UNSUPPORTED;
     }
     b->gpu = true;
@@ -1080,7 +1088,7 @@ sa_result sa::backend_create(sa_engine &engine)
     AttrInfo_AddLoader(&b->attributes, 0, GPU_FLOAT, 4);
     AttrInfo_AddLoader(&b->attributes, 1, GPU_FLOAT, 2);
     AttrInfo_AddLoader(&b->attributes, 2, GPU_UNSIGNED_BYTE, 4);
-    b->corners = static_cast<Corner *>(linearAlloc(MOST_CORNERS * sizeof(Corner)));
+    b->corners = static_cast<Corner *>(linearAlloc(most_corners * sizeof(Corner)));
     if (b->corners == nullptr) {
         return SA_ERR_FULL;
     }
@@ -1346,6 +1354,9 @@ void sa3ds_batch_counts(uint64_t out[5])
 }
 
 /* the scene's points placed anew and taken again since the last call */
+/* the most a picture's arena held, for SA_3DS_ARENA (main.c reports it) */
+extern "C" uint32_t sa3ds_arena_most;
+uint32_t sa3ds_arena_most;
 uint64_t reuse_worked, reuse_reused;
 
 /* only screenshot diagnostics call this: never wait for a drawing thread,
@@ -2014,6 +2025,9 @@ sa_result sa_present_end(sa_engine *engine)
     render(b);
     sa3ds_draw_step = 0;
     sa3ds_ticks_render += svcGetSystemTick() - began;
+    if (b.picture->used() > sa3ds_arena_most) {
+        sa3ds_arena_most = b.picture->used();
+    }
     b.picture = nullptr;
     b.pictures++;
     post(*engine, SA_EVENT_PRESENTED, SA_NULL, 0);

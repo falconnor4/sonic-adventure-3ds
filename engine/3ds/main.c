@@ -194,10 +194,29 @@ void native_vsync(void)
         struct mallinfo m = mallinfo();
 
         native_report("at ten seconds");
-        native_log("sa3ds: heap %lu of %lu bytes in use, %lu bytes of linear "
-                   "memory free",
+        native_log("sa3ds: heap %lu of %lu bytes in use, %lu at the most (the heap's "
+                   "reach), %lu bytes of linear memory free of %lu",
                    (unsigned long)m.uordblks, (unsigned long)envGetHeapSize(),
-                   (unsigned long)linearSpaceFree());
+                   (unsigned long)m.arena, (unsigned long)linearSpaceFree(),
+                   (unsigned long)envGetLinearHeapSize());
+        {
+            extern void sa3ds_heapwatch_report(void) __attribute__((weak));
+
+            if (sa3ds_heapwatch_report && native_vsyncs == 1200) {
+                sa3ds_heapwatch_report();
+            }
+            extern uint32_t sa3ds_scene_peaks[5];
+            native_log("sa3ds: a picture's most: %lu vertices, %lu with its blend list, %lu blend "
+                       "triangles, %lu batches, %lu triangles",
+                       (unsigned long)sa3ds_scene_peaks[0], (unsigned long)sa3ds_scene_peaks[1],
+                       (unsigned long)sa3ds_scene_peaks[2], (unsigned long)sa3ds_scene_peaks[3],
+                       (unsigned long)sa3ds_scene_peaks[4]);
+            memset(sa3ds_scene_peaks, 0, sizeof sa3ds_scene_peaks);
+            sa1_names_report();
+            extern uint32_t sa3ds_arena_most;
+            native_log("sa3ds: a picture's arena held at most %lu bytes of %lu",
+                       (unsigned long)sa3ds_arena_most, (unsigned long)SA_3DS_ARENA);
+        }
         extern uint64_t sa3ds_ticks_give, sa3ds_ticks_render, sa3ds_ticks_wait,
             sa3ds_ticks_all;
         double ms = 1000.0 / SYSCLOCK_ARM11 / 600.0;
@@ -218,12 +237,15 @@ void native_vsync(void)
         if (sa3ds_profile) {
             /* the GPU's submission by part (backend.cpp) */
             extern uint64_t sa3ds_ticks_begin, sa3ds_ticks_parts[5], sa3ds_ticks_meshes;
-            extern uint64_t sa3ds_ticks_capture[4], sa3ds_ticks_model_parts[4];
+            extern uint64_t sa3ds_ticks_capture[4], sa3ds_ticks_model_parts[8];
 
-            native_log("sa3ds: a model's capture: state and matrix %.2f, part %.2f, the draw "
-                       "%.2f, shape %.2f",
-                       sa3ds_ticks_model_parts[0] * ms, sa3ds_ticks_model_parts[1] * ms,
-                       sa3ds_ticks_model_parts[2] * ms, sa3ds_ticks_model_parts[3] * ms);
+            native_log("sa3ds: a model's capture: state and matrix %.2f (state %.2f, palettes "
+                       "%.2f), part %.2f, the draw %.2f, shape %.2f; %.1f models a vsync, %.1f "
+                       "by palette",
+                       sa3ds_ticks_model_parts[0] * ms, sa3ds_ticks_model_parts[4] * ms,
+                       sa3ds_ticks_model_parts[5] * ms, sa3ds_ticks_model_parts[1] * ms,
+                       sa3ds_ticks_model_parts[2] * ms, sa3ds_ticks_model_parts[3] * ms,
+                       sa3ds_ticks_model_parts[6] / 600.0, sa3ds_ticks_model_parts[7] / 600.0);
             memset(sa3ds_ticks_model_parts, 0, sizeof sa3ds_ticks_model_parts);
 
             extern uint32_t sa3ds_palette_versions;
@@ -570,6 +592,11 @@ int main(int argc, char **argv)
     }
     read_settings();
     native_log("sa3ds: detailed timing %s", sa3ds_profile ? "on" : "off");
+    {
+        extern u32 __ctru_heap_size, __ctru_linear_heap_size;
+        native_log("sa3ds: startup heap %lu bytes, linear %lu bytes",
+                   (unsigned long)__ctru_heap_size, (unsigned long)__ctru_linear_heap_size);
+    }
     /* a CIA that carries the disc in its RomFS reads it there; else the
      * disc lies on the SD card */
     native_disc = ROMFS_DISC;
@@ -625,6 +652,10 @@ u32 __ctru_linear_heap_size = 12U << 20;
  * heap held 27 MB in use of 61 MB */
 #define HEAP_KEPT (48U << 20)
 
+/* an Old 3DS's split of its 64 MB (__system_allocateHeaps) */
+#define OLD_LINEAR (8U << 20)
+#define OLD_HEAP_LEAST (24U << 20)
+
 /* libctru's, which this takes the place of: the heap and the linear heap
  * from the application's memory past the image. libctru's stops the program
  * where there is less than the linear heap asks, before main can say why. a
@@ -675,8 +706,16 @@ void __system_allocateHeaps(void)
         short_of_memory = 1;
     }
     if (free < __ctru_linear_heap_size + HEAP_NEEDED) {
-        short_of_memory = 1;
-        __ctru_linear_heap_size = (free / 2) & ~0xfffU;
+        /* an Old 3DS's 64 MB: the GPU takes OLD_LINEAR, and the heap the
+         * rest, which must hold OLD_HEAP_LEAST. the stages' heaps reached
+         * at most 25.4 MB (Ice Cap, Azahar), and the linear heap held some
+         * 7 MB with the Old 3DS's command and corner buffers */
+        if (free >= OLD_LINEAR + OLD_HEAP_LEAST) {
+            __ctru_linear_heap_size = OLD_LINEAR;
+        } else {
+            short_of_memory = 1;
+            __ctru_linear_heap_size = (free / 2) & ~0xfffU;
+        }
     } else if (free > __ctru_linear_heap_size + HEAP_KEPT) {
         __ctru_linear_heap_size = (free - HEAP_KEPT) & ~0xfffU;
     }

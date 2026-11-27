@@ -78,9 +78,10 @@ static volatile int drawing_quit, quit_asked;
 int sa3ds_drawing_thread = -1;
 /* Set before the backend starts audio: an Old 3DS has no core 2. */
 int sa3ds_has_core2;
-/* the top screen's 2x1 supersampling (backend.cpp), which settings.txt's
- * "aa 0" turns off */
-int sa3ds_antialias = 1;
+/* the top screen's 2x1 supersampling (backend.cpp): settings.txt's "aa 0" or
+ * "aa 1" chooses, and by default a New 3DS takes it and an Old 3DS, whose 64
+ * MB holds less, draws at the screen's own size */
+int sa3ds_antialias = -1;
 /* the pictures a second the game may draw in play: 60 splits each of its 30
  * frames into two pictures, its logic still at 30. settings.txt's "fps 30"
  * keeps one picture a frame */
@@ -406,6 +407,9 @@ void native_play_open(const char *disc, int recorded)
     /* Choose only cores present on this model, before the backend starts
      * audio. Do not probe a missing core by trying to create a thread. */
     sa3ds_has_core2 = R_SUCCEEDED(model_result) && new_model;
+    if (sa3ds_antialias < 0) {
+        sa3ds_antialias = sa3ds_has_core2;
+    }
     if (!sa3ds_has_core2) {
         sa3ds_drawing_thread = 0;
     } else if (sa3ds_drawing_thread < 0) {
