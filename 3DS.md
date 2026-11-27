@@ -258,6 +258,16 @@ guard. Each unproved position or UV span still takes its original checks;
 only batches with both proofs omit the triangle scan. Both proofs share
 existing ARM mesh-view padding and change no vertex values.
 
+Blend sort keys use two words instead of three: depth stays a float, and
+screen space occupies the otherwise unused high bit of the triangle index.
+This saves 32 KiB for the 3DS's initial 8192 keys. The original floating-point
+comparisons and stable tie order remain. An ARM probe matched 32,768 sorted
+entries against the original comparator, including subnormals, signed zero,
+infinities and NaNs, in four rounding modes with flush-to-zero on and off.
+Focused scene/replay checks, byte comparisons in all four blend modes and
+the native image build passed. No FPS improvement is established for this
+memory reduction.
+
 Opaque meshsets allocate their final corner span once and fill it directly,
 rather than append a temporary three-corner array for every triangle. Blended
 triangles retain their original sort path. A before/after synthetic comparison

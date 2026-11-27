@@ -186,9 +186,16 @@ private:
      * times over, and took a 3DS a third of its drawing */
     struct BlendKey {
         float z;
-        uint32_t at; /* the triangle's place in blend_list_, and its order */
-        bool screen;
+        /* The high bit records screen space. The remaining bits retain
+         * the triangle's index and stable tie order. Depth stays a float. */
+        uint32_t order;
+        BlendKey() = default;
+        BlendKey(float depth, uint32_t at, bool screen)
+            : z(depth), order(at | (screen ? 0x80000000U : 0)) {}
+        bool screen() const { return (order & 0x80000000U) != 0; }
+        uint32_t at() const { return order & 0x7fffffffU; }
     };
+    static_assert(sizeof(BlendKey) == 8, "a blend sort key is two words");
     std::vector<BlendKey> blend_keys_;
     /* a draw's points as placed() places and lights them. these keep their
      * room from draw to draw */

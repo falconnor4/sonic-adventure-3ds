@@ -1314,6 +1314,8 @@ void Scene::finish()
      * another by its draw's or its own as the blend says, or keeps its
      * place. a tie keeps the draws' order, the triangle's place deciding, as
      * a stable sort of the triangles does */
+    static_assert(MOST_TRIANGLES < 0x80000000U,
+                  "a blend key needs a bit beyond the triangle index");
     blend_keys_.resize(blend_list_.size());
     for (uint32_t i = 0; i < blend_list_.size(); i++) {
         const BlendTriangle &t = blend_list_[i];
@@ -1324,8 +1326,8 @@ void Scene::finish()
     }
     std::sort(blend_keys_.begin(), blend_keys_.end(),
               [](const BlendKey &a, const BlendKey &b) {
-                  if (a.screen != b.screen) {
-                      return b.screen;
+                  if (a.screen() != b.screen()) {
+                      return b.screen();
                   }
                   if (a.z > b.z) {
                       return true;
@@ -1333,10 +1335,10 @@ void Scene::finish()
                   if (b.z > a.z) {
                       return false;
                   }
-                  return a.at < b.at;
+                  return a.order < b.order;
               });
     for (const BlendKey &k : blend_keys_) {
-        const BlendTriangle &t = blend_list_[k.at];
+        const BlendTriangle &t = blend_list_[k.at()];
 
         add(vertices_, batches_, t.state, t.corners, 3);
     }
