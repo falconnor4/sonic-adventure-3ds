@@ -234,6 +234,22 @@ must match; missing or changed snapshots use the original hash path. Only
 copy. Setting the callback clears them, and threaded drawing leaves it off.
 The adapter fixture writes identical capture files with snapshots on and off.
 
+A replay copies each retained blended-triangle span in one vector insertion,
+then refreshes its view depths in place. Its state, corner bytes and ordering
+are unchanged. The focused scene test compares cached and fresh frames while
+forcing buffer growth and changing the view depth; a separate before/after
+comparison matched all four blend modes. The native image build passed.
+In the same Old-mode Emerald Coast sample, scene processing fell from 7.33
+to 7.23 ms per original tick and total time from 26.20 to 26.10 ms (about
+19.2 rendered FPS). This remains a small emulator-sample improvement.
+
+A temporary two-frame trace at tick 1193 found 4678 points reused, 184 missed
+for changed geometry, 2028 for changed pose/light and 526 for other shading
+state. It found no misses explained solely by UV changes, mesh identity or
+cache-grid matching. These are one-frame diagnostic counts, not whole-stage
+coverage; they support reducing placement/copy cost rather than loosening
+the cache tolerances. The temporary trace is removed from normal gameplay.
+
 The adapter tracks occupied resource slots in a bitmap, so aging reads only
 live entries instead of all table keys. It keeps ascending slot order and
 the same retention rules, including scene-held resources. The bitmaps cost

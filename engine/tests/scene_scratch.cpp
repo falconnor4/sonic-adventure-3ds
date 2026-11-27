@@ -62,6 +62,47 @@ int main() {
         std::fprintf(stderr, "scratch-buffer scene changed: %016llx\n", hash);
         return 1;
     }
+    /* Retained blend spans survive vector growth and refresh their view
+     * depths. Compare cached frames with a fresh placement of the same
+     * opaque and blended draws; three 3000-triangle spans exceed the initial
+     * blend capacity. */
+    {
+        struct Many { sa_meshset head; uint16_t corners[9000]; } many{};
+        many.head.corners = 9000;
+        for (uint32_t i = 0; i < 9000; i++) many.corners[i] = i % 128;
+        pc::MeshView large = mesh;
+        large.count = 128; large.serial = 1; large.triangles = 3000;
+        large.sets = reinterpret_cast<const uint8_t *>(&many);
+        pc::Scene cached, fresh;
+        cached.open(SA_PC_BLEND_TRIANGLE); cached.reuse(true);
+        fresh.open(SA_PC_BLEND_TRIANGLE);
+        for (uint32_t frame = 0; frame < 3; frame++) {
+            sa_picture view = picture; view.view.world_to_view[11] = float(frame) / 8;
+            cached.begin(view); fresh.begin(view);
+            cached.palettes(palettes.data()); fresh.palettes(palettes.data());
+            for (uint32_t j = 0; j < 4; j++) {
+                sa_draw placed = draw; placed.object_to_world[11] = float(j) / 2;
+                sa_material material = mat; material.flags = j ? SA_MAT_BLEND : 0;
+                sa_shade palette = shade; palette.mode = SA_SHADE_PALETTE;
+                cached.draw(placed, large, &material, &texture, palette);
+                fresh.draw(placed, large, &material, &texture, palette);
+            }
+            cached.finish(); fresh.finish();
+            if (cached.vertices().size() != fresh.vertices().size() ||
+                cached.batches().size() != fresh.batches().size() ||
+                std::memcmp(cached.vertices().data(), fresh.vertices().data(),
+                            fresh.vertices().size() * sizeof(pc::Vertex)) != 0 ||
+                std::memcmp(cached.batches().data(), fresh.batches().data(),
+                            fresh.batches().size() * sizeof(pc::Batch)) != 0) {
+                std::fprintf(stderr, "retained blend span changed\n"); return 1;
+            }
+        }
+        uint64_t worked, taken;
+        cached.reuse_counts(worked, taken);
+        if (taken == 0) {
+            std::fprintf(stderr, "retained blend span was not exercised\n"); return 1;
+        }
+    }
     /* Parsed mesh bounds reject nonfinite and just-outside inputs. The
      * additional state bit must never alter a generated vertex. */
     struct SmallMesh {

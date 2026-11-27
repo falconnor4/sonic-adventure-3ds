@@ -476,13 +476,20 @@ bool Scene::replay(uint64_t key, const sa_draw &d, const sa_shade &shade)
     float draw_z = view_z(origin);
 
     now.blends = static_cast<uint32_t>(blend_list_.size());
-    for (uint32_t i = 0; i < was.blend_count; i++) {
-        BlendTriangle t = last_blend_list_[was.blends + i];
+    /* A placing's blend triangles are contiguous in the retained picture.
+     * Copy that span once, then refresh only the depths the current view
+     * changes. This avoids a temporary triangle and a vector append each. */
+    if (was.blend_count != 0) {
+        auto first = last_blend_list_.begin() + was.blends;
 
-        t.draw_z = draw_z;
-        t.own_z = (view_z(t.corners[0].at) + view_z(t.corners[1].at) + view_z(t.corners[2].at)) /
-                  3.0F;
-        blend_list_.push_back(t);
+        blend_list_.insert(blend_list_.end(), first, first + was.blend_count);
+        for (uint32_t i = 0; i < was.blend_count; i++) {
+            BlendTriangle &t = blend_list_[now.blends + i];
+
+            t.draw_z = draw_z;
+            t.own_z = (view_z(t.corners[0].at) + view_z(t.corners[1].at) + view_z(t.corners[2].at)) /
+                      3.0F;
+        }
     }
     triangle_count_ += was.triangles;
     reused_points_ += was.points;
