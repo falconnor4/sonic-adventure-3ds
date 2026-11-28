@@ -1474,7 +1474,7 @@ void sa3ds_dump_hang(const char *path)
             fwrite(side, 2, 2, out);
         }
     }
-    fwrite(b.corners, sizeof(Corner), std::min(sent_corners, MOST_CORNERS), out);
+    fwrite(b.corners, sizeof(Corner), std::min(sent_corners, most_corners), out);
     fclose(out);
 }
 
