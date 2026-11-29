@@ -159,21 +159,42 @@ static int find_nocase(const char *name, char *out, size_t size)
 
 const char *native_disc_extra;
 int native_voices_english = 1;
+int native_text_english = 1;
+
+/* name's entry in the current directory under root, as root spells it, in
+ * out */
+static int find_under(const char *root, const char *name, char *out,
+                      size_t size)
+{
+    char folder[512];
+
+    snprintf(folder, sizeof folder, directory[0] ? "%s/%s" : "%s%s", root,
+             directory);
+    return entry_nocase(folder, name, out, size);
+}
+
+/* name's file in the current directory, in out: the English text's where the
+ * extra directory holds it and the text is English, else the disc's, else
+ * the extra directory's */
+static int find_file(const char *name, char *out, size_t size)
+{
+    char english[512];
+
+    if (native_disc_extra && native_text_english) {
+        snprintf(english, sizeof english, "%s/english", native_disc_extra);
+        if (find_under(english, name, out, size)) {
+            return 1;
+        }
+    }
+    return find_nocase(name, out, size) ||
+           (native_disc_extra && find_under(native_disc_extra, name, out, size));
+}
 
 FILE *native_disc_file(const char *name)
 {
     char path[1024];
-    char folder[512];
 
-    if (find_nocase(name, path, sizeof path)) {
-        return fopen(path, "rb");
-    }
-    if (native_disc_extra == NULL) {
-        return NULL;
-    }
-    snprintf(folder, sizeof folder, directory[0] ? "%s/%s" : "%s%s", native_disc_extra,
-             directory);
-    return entry_nocase(folder, name, path, sizeof path) ? fopen(path, "rb") : NULL;
+    return find_file(name, path, sizeof path) ? fopen(path, "rb") : NULL;
 }
 
 uint32_t native_disc_file_id(const char *name)
@@ -456,7 +477,7 @@ struct gdfs *gdFsOpen(const char *name, void *dirrec)
     (void)dirrec;
     snprintf(native_last_opened, sizeof native_last_opened, "%s", name);
     uint64_t began = LOAD_TICK();
-    int found = find_nocase(name, path, sizeof path);
+    int found = find_file(name, path, sizeof path);
     uint64_t looked = LOAD_TICK();
 
     file = found ? fopen(path, "rb") : NULL;
@@ -471,6 +492,7 @@ struct gdfs *gdFsOpen(const char *name, void *dirrec)
         fprintf(stderr, "sa1: no file %s on the disc\n", name);
         return NULL;
     }
+    native_text_read(name);
     if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) < 0) {
         why = strerror(errno);
     } else if (size > INT32_MAX) {

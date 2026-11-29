@@ -27,6 +27,10 @@
 #define DISC_ROOT ROOT "/disc"
 /* the disc a CIA may carry in its RomFS, which the build puts there */
 #define ROMFS_DISC "romfs:/disc"
+/* the US release's English voices and text, as engine/tools/usdisc.py
+ * writes them: the CIA's, else the SD card's */
+#define ROMFS_US "romfs:/us"
+#define US_ROOT ROOT "/us"
 #define CARD_PATH ROOT "/card.bin"
 /* the game's main thread's stack, as the PC's runner gives it 16 MB: the
  * game's frames are the SH-4's, and the engine's run on it too */
@@ -459,6 +463,10 @@ static void read_settings(void)
             /* "voices japanese" plays the disc's own, where the US
              * release's English voices lie beside it */
             native_voices_english = strcmp(keys, "japanese") != 0;
+        } else if (sscanf(line, "text %95s", keys) == 1) {
+            /* "text japanese" shows the disc's own, where the US release's
+             * English text lies beside it */
+            native_text_english = strcmp(keys, "japanese") != 0;
         } else if (sscanf(line, "keys %95s", keys) == 1) {
             /* a script of keys, as the PC's --keys plays one: the pad's
              * record from it in place of the console's buttons */
@@ -512,6 +520,14 @@ int main(int argc, char **argv)
     if (!first) {
         refuse("no disc at sdmc:/sa3ds/disc: copy the disc's files there, "
                "1ST_READ.BIN and SONICADV/ among them");
+    }
+    {
+        struct stat us;
+
+        native_disc_extra = strcmp(native_disc, ROMFS_DISC) == 0 ? ROMFS_US : US_ROOT;
+        if (stat(native_disc_extra, &us) != 0) {
+            native_disc_extra = NULL;
+        }
     }
     native_log("sa3ds: the disc at %s", native_disc);
     fclose(first);

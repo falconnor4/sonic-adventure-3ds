@@ -23,11 +23,24 @@ static inline void *native_widen(uint32_t reference)
 extern const char *native_disc;
 /* a second directory that native_disc_file looks in for a file the disc
  * lacks, laid out as the disc is: the US release's English voices, which
- * engine/tools/usdisc.py writes. NULL for none */
+ * engine/tools/usdisc.py writes. its english/ holds the US release's text
+ * by the disc's names, which native_disc_file takes ahead of the disc's.
+ * NULL for none */
 extern const char *native_disc_extra;
 /* nonzero to play the US release's English voices where the extra
  * directory holds them; 0 for the disc's own Japanese. 1 by default */
 extern int native_voices_english;
+/* nonzero to read the US release's English text where the extra
+ * directory's english/ holds it; 0 for the disc's own Japanese. 1 by
+ * default */
+extern int native_text_english;
+/* text, a line the game prints, or the US release's English line in its
+ * place, where the extra directory's TEXT_EN.BIN pairs one with it in the
+ * modules the game last read (engine/native/text.c) */
+const char *native_text(const char *text);
+/* note name, a file the game opens, where it is a module whose lines
+ * native_text pairs within */
+void native_text_read(const char *name);
 extern unsigned long native_vsyncs;
 /* the stage and act the run begins after the opening. the stage is -1 for
  * the menus */

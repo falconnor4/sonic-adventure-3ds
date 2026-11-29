@@ -593,7 +593,7 @@ pc:
 ## play the native game from Emerald Coast's start, in a window
 play:
 
-## write the US release's English voices from orig-us/'s .cue, in build/us/
+## write the US release's English voices and text from orig-us/'s .cue, in build/us/
 us:
 
 ## check the engine's C ABI, and run the engine's tests

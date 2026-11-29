@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""the US release's English voices, for the PC and 3DS games: reads the US
-disc's .cue and its tracks, and writes, under OUT, SONICADV/EVENT_ADX_US.AFS
-as the disc holds it and SONICADV/VOICE_US.MAP, which takes each voice of the
-Japanese disc's EVENT_ADX.AFS to its place in the US archive
+"""the US release's English voices and text, for the PC and 3DS games: reads
+the US disc's .cue and its tracks, and writes, under OUT, SONICADV/EVENT_ADX_US.AFS
+as the disc holds it, SONICADV/VOICE_US.MAP, which takes each voice of the
+Japanese disc's EVENT_ADX.AFS to its place in the US archive, and under
+OUT/english/SONICADV/ the English message files, by the Japanese disc's names,
+and OUT/TEXT_EN.BIN, the English line of each Japanese line the game's code
+holds
 
 the US build numbers its voices apart from the Japanese 1.007 build: its
 EVENT_ADX.AFS holds 2044 Japanese voices where 1.007's holds 2088, and its
@@ -17,17 +20,67 @@ voice
 VOICE_US.MAP: "SAVMAP1\\0", a u32 count, then a u16 per 1.007 voice, its US
 place, or 0xffff for none, all little-endian
 
-usage: usdisc.py US.cue JAPANESE_EVENT_ADX.AFS OUT"""
+the fields' message files, what the people and the hints of Station Square,
+the Mystic Ruins and the past say: each loads whole at its field's
+field_messages and points at its own words by address. the US build loads
+Station Square's 8 KB lower than 1.007, so its words that point into the
+file move up by the difference. the English file takes the US scripts, which
+it was written for, and fits 1.007's room, up to the module area's end
+
+the code's lines: each US module holds a line in five languages, Japanese,
+English, French, Spanish and German, in tables of a group of lines per
+language, back to back, or a page of lines per language, each ended by a
+null. the English line in a Japanese line's place is the one the US build
+shows where 1.007 shows the Japanese, which the US script, rewritten, needn't
+say alike. where 1.007 changed lines the US build didn't, a run of 1.007's
+lines between two it shares with the US build takes the US lines between
+theirs, in order, where they number as many. a module's load address is the
+one its words name its lines from most often
+
+TEXT_EN.BIN: "SATEXT1\0", a u32 count, then a row per line, sorted by its
+hash, of the u32 FNV-1a hash of its module's name, a zero and the Japanese
+line, then the offsets from the file's start of those and of the English,
+each ending in a zero. a line pairs within each module that holds it, by
+the module's file name, and within the empty name, everywhere, where those
+pair it alike. a line's leading \a or \t, which says how the game lays it
+out, is in neither: the game's own stays. the English takes no byte of 0x80
+or more, which the game's font reads as the first of two
+
+usage: usdisc.py US.cue JAPANESE_DISC OUT"""
+import collections
 import hashlib
 import os
 import re
 import struct
 import sys
+import unicodedata
 
 SECTOR = 2352
 DATA = 16  # a mode 1 sector's data, past its sync and header
 HIGH = 45000  # the first sector of a GD-ROM's high-density area
 NONE = 0xFFFF
+# where 1.007's fields load their message files (config/*/symbols.txt's
+# field_messages), and the module area's end, which bounds them
+MESSAGES = {"SS": 0x0CB48000, "MR": 0x0CB4A000, "PAST": 0x0CB4A000}
+MODULE_END = 0x0CB50000
+# a file's characters, the message files' last letter: Sonic, Miles, Knuckles,
+# Amy, E-102, Big, and the last story's
+SPEAKERS = "SMKAEBL"
+# the modules that hold the game's code and its lines
+MODULES = re.compile(r"(1ST_READ\.BIN|(EV[0-9A-F]{4}|ADV\w*|STG\d\d|B_\w+|AL_\w+|SUMMARY|ADVERTISE|"
+                     r"MINICART|SBOARD|SHOOTING|TIKAL_PROG)\.PRS)")
+# a Shift-JIS character, and a line of text: ASCII, newlines, the game's
+# layout bytes and Shift-JIS
+KANJI = re.compile(rb"[\x81-\x9f\xe0-\xef][\x40-\xfc]")
+KANA = re.compile(rb"[\x81-\x83][\x40-\xfc]")
+# a line of any language's, and an English line
+TEXT = re.compile(rb"[\x07\t\n\x20-\x7e\x80-\xfc]+")
+ENGLISH = re.compile(rb"[\x07\t\n\x20-\x7e]+")
+LINE = re.compile(rb"(?:[\x07\t\x20-\x7e\n]|[\x81-\x9f\xe0-\xef][\x40-\xfc])+")
+LANGUAGES = 5
+# the load addresses tried beside those the words point to most: 1ST_READ's,
+# the stages' and fields' module area's, and the events'
+BASES = (0x8C010000, 0x0C900000, 0x0CB80000)
 
 
 class Track:
@@ -186,10 +239,267 @@ def build_map(japanese, us):
     return found
 
 
+def rebased(data, start, to):
+    """data, a message file built to load at start, as it loads at to: each
+    aligned word that points into it moves by the difference"""
+    out = bytearray(data)
+    for at in range(0, len(out) - 3, 4):
+        word = struct.unpack_from("<I", out, at)[0]
+        if start <= word < start + len(out):
+            struct.pack_into("<I", out, at, word - start + to)
+    return bytes(out)
+
+
+def messages(disc, out):
+    """writes the English message files under out by 1.007's names, and
+    returns how many"""
+    folder = os.path.join(out, "english", "SONICADV")
+    os.makedirs(folder, exist_ok=True)
+    written = 0
+    for field, to in MESSAGES.items():
+        for speaker in SPEAKERS:
+            name = f"SONICADV/{field}_MES_{speaker}_E.BIN"
+            if name not in disc.files:
+                continue
+            data = disc.read(name, 0, disc.files[name][1])
+            # the table the header points at lies in the file's first 4 KB
+            start = struct.unpack_from("<I", data, 4)[0] & ~0xFFF
+            # the loader reads whole sectors
+            if -(-len(data) // 2048) * 2048 > MODULE_END - to:
+                sys.exit(f"{name}: {len(data)} bytes, more than 1.007's room at {to:#x} holds")
+            path = os.path.join(folder, f"{field}_MES_{speaker}.BIN")
+            with open(path + ".tmp", "wb") as f:
+                f.write(rebased(data, start, to))
+            os.replace(path + ".tmp", path)
+            written += 1
+    return written
+
+
+def prs(data):
+    """data's PRS stream, decoded"""
+    out = bytearray()
+    at = bits = left = 0
+
+    def bit():
+        nonlocal at, bits, left
+        if left == 0:
+            bits, at, left = data[at], at + 1, 8
+        b = bits & 1
+        bits >>= 1
+        left -= 1
+        return b
+
+    while True:
+        if bit():
+            out.append(data[at])
+            at += 1
+            continue
+        if bit():
+            word = data[at] | data[at + 1] << 8
+            at += 2
+            if word == 0:
+                return bytes(out)
+            offset, size = (word >> 3) - 0x2000, word & 7
+            if size == 0:
+                size, at = data[at] + 1, at + 1
+            else:
+                size += 2
+        else:
+            size = (bit() << 1 | bit()) + 2
+            offset, at = data[at] - 0x100, at + 1
+        start = len(out) + offset
+        for k in range(size):
+            out.append(out[start + k])
+
+
+def bare(line):
+    """line without its layout byte"""
+    return line[1:] if line[:1] in (b"\x07", b"\t") else line
+
+
+def strings(data):
+    """{offset: bytes} of each zero-ended run of data, past any 0xff fill"""
+    found = {}
+    for m in re.finditer(rb"[^\x00]{1,1024}\x00", data):
+        text, at = m.group()[:-1], m.start()
+        while text[:1] == b"\xff":
+            text, at = text[1:], at + 1
+        if text:
+            found[at] = text
+    return found
+
+
+def japanese(text):
+    """whether text is a Japanese line: text with kana or the full-width
+    signs, which accented Latin-1 never reads as"""
+    return LINE.fullmatch(text) is not None and KANA.search(text) is not None
+
+
+def module_lines(data):
+    """[Japanese line] of data's Japanese lines, by offset"""
+    return [bare(t) for _, t in sorted(strings(data).items()) if japanese(t)]
+
+
+def tables(data, words, texty, base):
+    """[(offset, Japanese, English)] of the tables of lines a US module holds
+    when it loads at base"""
+    slot = {at: w - base for at, w in words.items() if w - base in texty}
+    kana = lambda at: japanese(texty[slot[at]])
+    pairs = []
+    # a table steps by its entry, a pointer or a page of one and its words
+    for step in range(4, 36, 4):
+        for first in sorted(slot):
+            if first - step in slot:
+                continue
+            run = [first]
+            while run[-1] + step in slot:
+                run.append(run[-1] + step)
+            # the run's tables in turn, each a group of Japanese lines and as
+            # many of each other language's, back to back. a run that doesn't
+            # part into such tables gives none
+            found, k = [], 0
+            while k < len(run):
+                n = 0
+                while k + n < len(run) and kana(run[k + n]):
+                    n += 1
+                # the other languages' groups, to the next Japanese line or
+                # the run's end: four or, where German has none, three
+                end = k + n
+                while end < len(run) and not kana(run[end]):
+                    end += 1
+                if n == 0 or (end - k) not in (LANGUAGES * n, (LANGUAGES - 1) * n):
+                    found = None
+                    break
+                found.append((run[k:k + n], run[k + n:k + 2 * n]))
+                k = end
+            if found is None:
+                # or a group each ended by a null entry: a page's lines
+                found = []
+                groups, at = [], first
+                while len(groups) < LANGUAGES:
+                    group = []
+                    while at in slot:
+                        group.append(at)
+                        at += step
+                    if not group or words.get(at, 1) != 0:
+                        break
+                    groups.append(group)
+                    at += step
+                if len(groups) == LANGUAGES and all(len(g) == len(groups[0]) for g in groups) and \
+                        all(kana(a) for a in groups[0]) and \
+                        not any(kana(a) for g in groups[1:] for a in g):
+                    found = [(groups[0], groups[1])]
+            for jp, en in found or ():
+                english = [texty[slot[at]] for at in en]
+                if all(ENGLISH.fullmatch(t) for t in english):
+                    pairs += [(slot[j], bare(texty[slot[j]]), bare(t)) for j, t in zip(jp, english)]
+    return pairs
+
+
+def module_pairs(data):
+    """[(offset, Japanese, English)] of a US module's lines, by offset"""
+    texty = {at: t for at, t in strings(data).items() if TEXT.fullmatch(t)}
+    words = {at: struct.unpack_from("<I", data, at)[0] for at in range(0, len(data) - 3, 4)}
+    # the load address that the most words name a Japanese line's start by,
+    # on 64 KB
+    by_low = collections.defaultdict(list)
+    for at, text in texty.items():
+        if len(text) >= 4 and japanese(text):
+            by_low[at & 0xFFFF].append(at)
+    votes = collections.Counter(w - at for w in words.values() if w >> 24 in (0x0C, 0x8C)
+                                for at in by_low.get(w & 0xFFFF, ()) if w >= at)
+    best = []
+    for base in [b for b, _ in votes.most_common(3)] + list(BASES):
+        pairs = tables(data, words, texty, base)
+        if len(pairs) > len(best):
+            best = pairs
+    return sorted(set(best))
+
+
+def ascii(text):
+    """text, Latin-1, as ASCII: each accented letter as its letter, and
+    anything else of 0x80 or more dropped"""
+    plain = unicodedata.normalize("NFKD", text.decode("latin-1"))
+    return plain.encode("ascii", "ignore")
+
+
+def code_text(disc, japanese_disc, out):
+    """writes TEXT_EN.BIN under out, and returns how many lines it pairs, and
+    how many of them by their neighbours. a line pairs within its module,
+    and also everywhere where every module that holds it pairs it alike"""
+    rows = {}
+    everywhere = collections.defaultdict(set)
+    placed = 0
+    folders = {}
+    for name in sorted(disc.files):
+        file = name.split("/")[-1].upper()
+        if not MODULES.fullmatch(file):
+            continue
+        raw = disc.read(name, 0, disc.files[name][1])
+        pairs = module_pairs(prs(raw) if file.endswith(".PRS") else raw)
+        module = file.encode()
+        for _, jp, en in pairs:
+            rows.setdefault((module, jp), ascii(en))
+        # 1.007's own module, whose changed lines take the US lines by
+        # their places between the lines both share
+        folder = os.path.dirname(name)
+        if folder not in folders:
+            path = os.path.join(japanese_disc, folder)
+            folders[folder] = {f.upper(): os.path.join(path, f) for f in os.listdir(path)} \
+                if os.path.isdir(path) else {}
+        path = folders[folder].get(file)
+        if path is not None and pairs:
+            with open(path, "rb") as f:
+                data = f.read()
+            ours = module_lines(prs(data) if file.endswith(".PRS") else data)
+            theirs = [(jp, en) for _, jp, en in pairs]
+            where = {}
+            for j, (jp, _) in enumerate(theirs):
+                where.setdefault(jp, j)
+            anchors = [(-1, -1)]
+            for i, t in enumerate(ours):
+                if t in where and where[t] > anchors[-1][1]:
+                    anchors.append((i, where[t]))
+            anchors.append((len(ours), len(theirs)))
+            for (i0, j0), (i1, j1) in zip(anchors, anchors[1:]):
+                run, slots = ours[i0 + 1:i1], theirs[j0 + 1:j1]
+                if run and len(run) == len(slots):
+                    for t, (_, en) in zip(run, slots):
+                        if (module, t) not in rows:
+                            rows[(module, t)] = ascii(en)
+                            placed += 1
+    for (module, jp), en in rows.items():
+        everywhere[jp].add(en)
+    for jp, ens in everywhere.items():
+        if len(ens) == 1:
+            rows[(b"", jp)] = next(iter(ens))
+    table = sorted((fnv(module + b"\0" + jp), module, jp, en) for (module, jp), en in rows.items())
+    blob = bytearray()
+    head = bytearray(b"SATEXT1\0" + struct.pack("<I", len(table)))
+    first = len(head) + 12 * len(table)
+    for h, module, jp, en in table:
+        head += struct.pack("<III", h, first + len(blob), first + len(blob) + len(module) + len(jp) + 2)
+        blob += module + b"\0" + jp + b"\0" + en + b"\0"
+    path = os.path.join(out, "TEXT_EN.BIN")
+    with open(path + ".tmp", "wb") as f:
+        f.write(head + blob)
+    os.replace(path + ".tmp", path)
+    return len(everywhere), placed
+
+
+def fnv(text):
+    """text's 32-bit FNV-1a hash"""
+    h = 0x811C9DC5
+    for c in text:
+        h = (h ^ c) * 0x01000193 & 0xFFFFFFFF
+    return h
+
+
 def main():
     if len(sys.argv) != 4:
         sys.exit(__doc__)
-    cue, japanese_afs, out = sys.argv[1:]
+    cue, japanese_disc, out = sys.argv[1:]
+    japanese_afs = os.path.join(japanese_disc, "SONICADV", "EVENT_ADX.AFS")
     disc = Disc(high_track(cue))
     for name in ("SONICADV/EVENT_ADX.AFS", "SONICADV/EVENT_ADX_US.AFS"):
         if name not in disc.files:
@@ -212,6 +522,10 @@ def main():
     os.replace(path + ".tmp", path)
     exact = sum(1 for i, j in enumerate(found) if j != NONE and japanese[i][0] == us[j][0])
     near = sum(1 for j in found if j != NONE) - exact
+    written = messages(disc, out)
+    print(f"usdisc: {written} message files in English")
+    lines, placed = code_text(disc, japanese_disc, out)
+    print(f"usdisc: {lines} lines of the code in English, {placed} of them by their neighbours")
     print(f"usdisc: {len(found)} voices, {exact} matched byte for byte, {near} by their neighbours, "
           f"{found.count(NONE)} kept in Japanese")
 
