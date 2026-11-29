@@ -39,6 +39,7 @@
 #include "texture_commands.h"
 
 #include "draw.v.shbin.h"
+#include "lit.v.shbin.h"
 #include "prelude.h"
 
 /* the time the frame takes, which the runner logs (front.c) */
@@ -72,7 +73,8 @@ extern "C" LightLock sa3ds_engine_lock;
 extern "C" int game_mode;
 /* settings.txt's "aa 0" draws the top screen without its supersampling, and
  * "fps 30" holds the game at one picture a frame (front.c) */
-extern "C" int sa3ds_antialias, sa3ds_fps;
+extern "C" int sa3ds_antialias, sa3ds_fps, sa3ds_resident, sa3ds_batch_sort;
+uint64_t merged_batches;
 
 /* State binding remains citro3d's; only the fixed array-draw packet is
  * copied as one block after the first ordinary draw of a framebuffer. */
@@ -104,6 +106,14 @@ constexpr uint32_t AA_DISPLAY_FLAGS =
 constexpr uint32_t MOST_CORNERS_NEW = 3U << 15;
 constexpr uint32_t MOST_CORNERS_OLD = 1U << 16;
 uint32_t most_corners = MOST_CORNERS_NEW;
+/* the resident area past the frame's corners (pc::Scene::resident): a ring
+ * of a draw's own corners, kept from picture to picture. settings.txt's
+ * "resident 1" turns it on. with it, an Old 3DS's frame places fewer corners
+ * of its own */
+constexpr uint32_t RESIDENT_CORNERS_NEW = 1U << 17;
+constexpr uint32_t RESIDENT_CORNERS_OLD = 1U << 16;
+constexpr uint32_t MOST_CORNERS_OLD_RESIDENT = 1U << 14;
+uint32_t resident_corners = 0;
 constexpr uint32_t NO_VIEW = UINT32_MAX;
 /* the most materials a draw's list may hold */
 constexpr uint32_t MOST_MATERIALS = 4096;
@@ -171,7 +181,22 @@ struct Backend {
     shaderProgram_s program;
     C3D_AttrInfo attributes;
     C3D_BufInfo buffers;
-    Corner *corners = nullptr; /* most_corners of them, in linear memory */
+    /* most_corners of them for the frame, then resident_corners of the
+     * resident area, in linear memory */
+    Corner *corners = nullptr;
+    pc::ResidentHost resident;
+    /* the resident draws' corners, resident_corners of them in linear
+     * memory, their shader, and the palettes' base colors it reads, a row of
+     * 256 for each of the eight */
+    pc::LitCorner *lit = nullptr;
+    DVLB_s *lit_dvlb = nullptr;
+    shaderProgram_s lit_program;
+    C3D_AttrInfo lit_attributes;
+    C3D_BufInfo lit_buffers;
+    int lit_eye = 0, lit_place = 0, lit_light = 0;
+    C3D_Tex palette_tex;
+    bool palette_made = false;
+    uint32_t palette_words[SA_PALETTES * SA_PALETTE_ENTRIES * 2] = {};
     std::vector<Resource> resources;
     /* textures by index - 1, and the indices free for reuse. a texture
      * released goes once the GPU's last picture is drawn */
@@ -399,31 +424,33 @@ GPU_TEXTURE_WRAP_PARAM wrap(uint32_t sample, uint32_t clamp, uint32_t flip)
 /* the combiner for a batch: the texel times the point's color, the texel
  * alone under a decal, or the point's color alone. an opaque batch counts
  * the texel's alpha as 1, as the PC's shader does */
-void combine(uint32_t flags, bool textured)
+void combine(uint32_t flags, bool textured, bool lit = false)
 {
     C3D_TexEnv *env = C3D_GetTexEnv(0);
+    /* a lit draw's point color is its palette's, the second texture's */
+    const GPU_TEVSRC color = lit ? GPU_TEXTURE1 : GPU_PRIMARY_COLOR;
 
     C3D_TexEnvInit(env);
     if (!textured) {
-        C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR,
-                      GPU_PRIMARY_COLOR);
+        C3D_TexEnvSrc(env, C3D_Both, color, color,
+                      color);
         C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
         return;
     }
     bool decal = (flags & pc::BATCH_DECAL) != 0;
     bool opaque = (flags & pc::BATCH_OPAQUE) != 0;
 
-    C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR,
-                  GPU_PRIMARY_COLOR);
+    C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, color,
+                  color);
     C3D_TexEnvFunc(env, C3D_RGB, decal ? GPU_REPLACE : GPU_MODULATE);
     if (opaque) {
-        C3D_TexEnvSrc(env, C3D_Alpha, decal ? GPU_CONSTANT : GPU_PRIMARY_COLOR,
-                      GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+        C3D_TexEnvSrc(env, C3D_Alpha, decal ? GPU_CONSTANT : color,
+                      color, color);
         C3D_TexEnvColor(env, 0xffffffff);
         C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
     } else {
-        C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, GPU_PRIMARY_COLOR,
-                      GPU_PRIMARY_COLOR);
+        C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, color,
+                      color);
         C3D_TexEnvFunc(env, C3D_Alpha, decal ? GPU_REPLACE : GPU_MODULATE);
     }
 }
@@ -527,6 +554,86 @@ void guard(Corner *out, uint32_t count, const float *safe, bool positions_bounde
         }
         unsent_triangles++;
     }
+}
+
+/* pc::Scene's upload of a draw's own corners into the resident area. a
+ * triangle the GPU can't take refuses the whole draw, which then goes as
+ * placed corners */
+bool resident_upload(void *context, uint32_t slot, const pc::LitCorner *corners, uint32_t count)
+{
+    pc::LitCorner *out = static_cast<pc::LitCorner *>(context) + slot;
+
+    if (slot + count > resident_corners || count % 3 != 0) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        const pc::LitCorner &c = corners[i];
+
+        /* the PICA200's 24-bit floats take a point and a normal this side
+         * of 2^40, and a texture coordinate inside UV_SPAN */
+        if (!sendable(c.at[0], c.at[1], c.at[2]) ||
+            !sendable(c.normal[0], c.normal[1], c.normal[2]) ||
+            !(fabsf(c.uv[0]) < UV_FAR && fabsf(c.uv[1]) < UV_FAR)) {
+            return false;
+        }
+    }
+    memcpy(out, corners, count * sizeof *out);
+    GSPGPU_FlushDataCache(out, count * sizeof *out);
+    return true;
+}
+
+/* place's rows for a resident draw: the picture's world rows times its own
+ * matrix, its point less the camera's in the CPU's full floats, as place
+ * subtracts it from a world corner */
+void set_resident_place(const Backend &b, const float *w, int place)
+{
+    double m[4][4];
+
+    for (int i = 0; i < 4; i++) {
+        const float *p = &b.world_place[i * 4];
+
+        for (int j = 0; j < 3; j++) {
+            m[i][j] = (double)p[0] * w[j] + (double)p[1] * w[4 + j] + (double)p[2] * w[8 + j];
+        }
+        m[i][3] = (double)p[0] * (w[3] - b.camera[0]) + (double)p[1] * (w[7] - b.camera[1]) +
+                  (double)p[2] * (w[11] - b.camera[2]) + p[3];
+    }
+    for (int i = 0; i < 4; i++) {
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, place + i, (float)m[i][0], (float)m[i][1],
+                      (float)m[i][2], (float)m[i][3]);
+    }
+}
+
+/* the palettes' base colors as the palette texture's texels: entry e of
+ * palette p at texel (e, p) of 256 by 8, in the PICA200's tiles of 8 by 8,
+ * each a Morton order, as RGBA8 words. a color is pc::rgba's, ARGB taken to
+ * the texel's R, G, B, A */
+void palette_texture(Backend &b, const uint32_t *words)
+{
+    if (!b.palette_made) {
+        if (!C3D_TexInit(&b.palette_tex, 256, 8, GPU_RGBA8)) {
+            return;
+        }
+        C3D_TexSetFilter(&b.palette_tex, GPU_NEAREST, GPU_NEAREST);
+        C3D_TexSetWrap(&b.palette_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        b.palette_made = true;
+    } else if (memcmp(b.palette_words, words, sizeof b.palette_words) == 0) {
+        return;
+    }
+    memcpy(b.palette_words, words, sizeof b.palette_words);
+    uint32_t *texels = static_cast<uint32_t *>(b.palette_tex.data);
+
+    for (uint32_t p = 0; p < SA_PALETTES; p++) {
+        for (uint32_t e = 0; e < SA_PALETTE_ENTRIES; e++) {
+            uint32_t argb = words[p * SA_PALETTE_ENTRIES * 2 + e * 2];
+            uint32_t x = e & 7, y = p & 7;
+            uint32_t morton = (x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2 |
+                              (x & 4) << 2 | (y & 4) << 3;
+
+            texels[(e >> 3) * 64 + morton] = (argb & 0x00ffffffU) << 8 | argb >> 24;
+        }
+    }
+    GSPGPU_FlushDataCache(texels, 256 * 8 * 4);
 }
 
 inline void place(const pc::Vertex &v, bool screen, const float *view,
@@ -753,10 +860,28 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
         1, GPUCMD_HEADER(0, 15, GPUREG_VTX_FUNC)
     };
     int culled = 0;
+    bool lit_bound = false; /* the lit shader's program and buffers are bound */
 
     for (const Placed &p : placed) {
         const pc::Batch &batch = *p.batch;
         const pc::State &s = batch.state;
+        bool lit = (s.flags & pc::BATCH_RESIDENT) != 0;
+
+        if (lit != lit_bound) {
+            /* each program keeps its own uniforms' places: the next batch
+             * sets them all again */
+            C3D_BindProgram(lit ? &b.lit_program : &b.program);
+            C3D_SetAttrInfo(lit ? &b.lit_attributes : &b.attributes);
+            C3D_SetBufInfo(lit ? &b.lit_buffers : &b.buffers);
+            if (lit && b.palette_made) {
+                C3D_TexBind(1, &b.palette_tex);
+            }
+            lit_bound = lit;
+            placed_world = -1;
+            shown = NAN;
+            combined = UINT32_MAX;
+            packet_ready = false;
+        }
         float shift = s.flags & pc::BATCH_SCREEN ? 0.0F : separation;
         int world = (s.flags & pc::BATCH_SCREEN) ? 0 : 1;
 
@@ -765,14 +890,28 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
         }
 
         bool uniforms_changed = false;
-        if (world != placed_world) {
+        if (s.flags & pc::BATCH_RESIDENT) {
+            /* each resident draw's own rows; the next batch sets its own */
+            if (placed_world != 2 + (int)s.reserved) {
+                const float *l = b.scene.resident_light(s.reserved);
+
+                set_resident_place(b, b.scene.resident_world(s.reserved), b.lit_place);
+                /* the palette's row's middle, of the texture's 8. the
+                 * PICA200's t runs up from the texture's last row in memory,
+                 * where palette_texture writes palette 7 */
+                C3D_FVUnifSet(GPU_VERTEX_SHADER, b.lit_light, l[0], l[1], l[2],
+                              (7.5F - l[3]) * 0.125F);
+                placed_world = 2 + (int)s.reserved;
+                uniforms_changed = true;
+            }
+        } else if (world != placed_world) {
             set_place(b, world != 0);
             placed_world = world;
             uniforms_changed = true;
         }
         if (shift != shown) {
-            C3D_FVUnifSet(GPU_VERTEX_SHADER, b.eye_uniform, shift, STEREO_CONVERGENCE,
-                          0.0F, 0.0F);
+            C3D_FVUnifSet(GPU_VERTEX_SHADER, lit ? b.lit_eye : b.eye_uniform, shift,
+                          STEREO_CONVERGENCE, 0.0F, 0.0F);
             shown = shift;
             uniforms_changed = true;
         }
@@ -794,11 +933,12 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             bound = s.texture;
             sampled = s.sample;
         }
-        uint32_t combine_key = (s.flags & (pc::BATCH_DECAL | pc::BATCH_OPAQUE)) | (textured ? 1U << 31 : 0);
+        uint32_t combine_key = (s.flags & (pc::BATCH_DECAL | pc::BATCH_OPAQUE)) |
+                               (textured ? 1U << 31 : 0) | (lit ? 1U << 30 : 0);
 
         if (combine_key != combined) {
             batch_counts[2]++;
-            combine(s.flags, textured);
+            combine(s.flags, textured, lit);
             combined = combine_key;
         }
         uint32_t blend_key = s.blend ? 0x10000U | s.src << 8 | s.dst : 0;
@@ -849,6 +989,12 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
         sa3ds_bound_texture = nullptr;
         sa3ds_bound_texture_commands = nullptr;
         batch_counts[0]++;
+    }
+    /* the next caller draws placed corners under the plain shader */
+    if (lit_bound) {
+        C3D_BindProgram(&b.program);
+        C3D_SetAttrInfo(&b.attributes);
+        C3D_SetBufInfo(&b.buffers);
     }
 }
 
@@ -943,9 +1089,56 @@ void render(Backend &b)
     bool bounded_camera = fabsf(b.camera[0]) <= 0x1p33F &&
                           fabsf(b.camera[1]) <= 0x1p33F &&
                           fabsf(b.camera[2]) <= 0x1p33F;
+    /* the batches in the order they go. a run of opaque world batches goes
+     * grouped by state, its texture first, keeping the draws' order among
+     * equals: depth decides what an opaque world triangle covers, whatever
+     * the order, and grouped batches' corners lie together, so those of one
+     * state go as one draw. the screen's, the blends and resident batches
+     * stay where they stand, and end a run. settings.txt's "batchsort 0"
+     * keeps the scene's order */
+    static std::vector<const pc::Batch *> order;
+    size_t run = 0;
+    auto sortable = [](const pc::Batch &batch) {
+        return (batch.state.flags & pc::BATCH_SCREEN) == 0 &&
+               (batch.state.flags & pc::BATCH_OPAQUE) != 0 && !batch.state.blend;
+    };
+    auto end_run = [&]() {
+        std::stable_sort(order.begin() + run, order.end(),
+                         [](const pc::Batch *x, const pc::Batch *y) {
+                             /* the resident draws together, under one shader */
+                             uint32_t rx = x->state.flags & pc::BATCH_RESIDENT;
+                             uint32_t ry = y->state.flags & pc::BATCH_RESIDENT;
+
+                             if (rx != ry) {
+                                 return rx > ry;
+                             }
+                             if (x->state.texture != y->state.texture) {
+                                 return x->state.texture < y->state.texture;
+                             }
+                             return memcmp(&x->state, &y->state, sizeof x->state) < 0;
+                         });
+        run = order.size();
+    };
+
+    order.clear();
     for (const pc::Batch &batch : batches) {
+        if (!sa3ds_batch_sort || !sortable(batch)) {
+            end_run();
+        }
+        order.push_back(&batch);
+        if (!sa3ds_batch_sort || !sortable(batch)) {
+            run = order.size();
+        }
+    }
+    end_run();
+    for (const pc::Batch *grouped : order) {
+        const pc::Batch &batch = *grouped;
         bool screen = (batch.state.flags & pc::BATCH_SCREEN) != 0;
 
+        if (batch.state.flags & pc::BATCH_RESIDENT) {
+            top.push_back(Placed{&batch, batch.first, batch.count / 3 * 3});
+            continue;
+        }
         if (sent + batch.count > most_corners) {
             break;
         }
@@ -976,7 +1169,17 @@ void render(Backend &b)
                 guard(&b.corners[sent], batch.count, screen ? screen_safe : b.ahead,
                       positions_bounded, uv_bounded);
             }
-            top.push_back(Placed{&batch, sent, batch.count / 3 * 3});
+            /* a batch of the last one's state whose corners follow its own
+             * joins its draw */
+            if (!top.empty() && top.back().first + top.back().count == sent &&
+                batch.count % 3 == 0 && !screen &&
+                !(top.back().batch->state.flags & (pc::BATCH_RESIDENT | pc::BATCH_SCREEN)) &&
+                memcmp(&top.back().batch->state, &batch.state, sizeof batch.state) == 0) {
+                top.back().count += batch.count;
+                merged_batches++;
+            } else {
+                top.push_back(Placed{&batch, sent, batch.count / 3 * 3});
+            }
         }
         sent += batch.count;
     }
@@ -1057,6 +1260,10 @@ sa_result sa::backend_create(sa_engine &engine)
      * stage's own above all: the scene gives those its corners again */
     b->scene.reuse(true);
     most_corners = sa3ds_has_core2 ? MOST_CORNERS_NEW : MOST_CORNERS_OLD;
+    if (sa3ds_resident) {
+        resident_corners = sa3ds_has_core2 ? RESIDENT_CORNERS_NEW : RESIDENT_CORNERS_OLD;
+        most_corners = sa3ds_has_core2 ? MOST_CORNERS_NEW : MOST_CORNERS_OLD_RESIDENT;
+    }
     if (!C3D_Init(sa3ds_has_core2 ? CMDBUF_BYTES : CMDBUF_BYTES_OLD)) {
         return SA_ERR_UNSUPPORTED;
     }
@@ -1106,6 +1313,32 @@ sa_result sa::backend_create(sa_engine &engine)
     b->corners = static_cast<Corner *>(linearAlloc(most_corners * sizeof(Corner)));
     if (b->corners == nullptr) {
         return SA_ERR_FULL;
+    }
+    if (resident_corners != 0) {
+        b->lit = static_cast<pc::LitCorner *>(linearAlloc(resident_corners * sizeof(pc::LitCorner)));
+        b->lit_dvlb = DVLB_ParseFile((u32 *)lit_v_shbin, lit_v_shbin_size);
+        if (b->lit == nullptr || b->lit_dvlb == nullptr) {
+            resident_corners = 0;
+        }
+    }
+    if (resident_corners != 0) {
+        shaderProgramInit(&b->lit_program);
+        shaderProgramSetVsh(&b->lit_program, &b->lit_dvlb->DVLE[0]);
+        b->lit_eye = shaderInstanceGetUniformLocation(b->lit_program.vertexShader, "eye");
+        b->lit_place = shaderInstanceGetUniformLocation(b->lit_program.vertexShader, "place");
+        b->lit_light = shaderInstanceGetUniformLocation(b->lit_program.vertexShader, "light");
+        AttrInfo_Init(&b->lit_attributes);
+        AttrInfo_AddLoader(&b->lit_attributes, 0, GPU_FLOAT, 3);
+        AttrInfo_AddLoader(&b->lit_attributes, 1, GPU_FLOAT, 2);
+        AttrInfo_AddLoader(&b->lit_attributes, 2, GPU_FLOAT, 3);
+        BufInfo_Init(&b->lit_buffers);
+        BufInfo_Add(&b->lit_buffers, b->lit, sizeof(pc::LitCorner), 3, 0x210);
+        b->resident.context = b->lit;
+        b->resident.size = resident_corners;
+        b->resident.upload = resident_upload;
+        b->scene.resident(&b->resident);
+        fprintf(stderr, "engine: %lu resident corners, %lu a frame\n",
+                (unsigned long)resident_corners, (unsigned long)most_corners);
     }
     BufInfo_Init(&b->buffers);
     BufInfo_Add(&b->buffers, b->corners, sizeof(Corner), 3, 0x210);
@@ -1373,6 +1606,7 @@ void sa3ds_batch_counts(uint64_t out[5])
 extern "C" uint32_t sa3ds_arena_most;
 uint32_t sa3ds_arena_most;
 uint64_t reuse_worked, reuse_reused;
+uint64_t resident_drawn, resident_uploaded, resident_refused;
 
 /* only screenshot diagnostics call this: never wait for a drawing thread,
  * or read its scene while it is still building a picture */
@@ -1419,6 +1653,14 @@ uint32_t sa3ds_underruns(void)
 
     audio_underruns_logged = now;
     return since;
+}
+
+extern "C" void sa3ds_resident_counts(uint64_t out[3])
+{
+    out[0] = resident_drawn;
+    out[1] = resident_uploaded;
+    out[2] = resident_refused;
+    resident_drawn = resident_uploaded = resident_refused = 0;
 }
 
 void sa3ds_reuse(uint64_t *worked, uint64_t *reused)
@@ -1877,6 +2119,9 @@ sa_result sa_present_palettes(sa_engine *engine, const sa_palettes *palettes)
     }
     memcpy(copy, palettes->words, sizeof palettes->words);
     b.scene.palettes(static_cast<const uint32_t *>(copy));
+    if (resident_corners != 0) {
+        palette_texture(b, palettes->words);
+    }
     return SA_OK;
 }
 
@@ -2082,6 +2327,14 @@ sa_result sa_present_end(sa_engine *engine)
         uint64_t worked, reused;
 
         b.scene.reuse_counts(worked, reused);
+        {
+            uint64_t draws, uploaded, refused;
+
+            b.scene.resident_counts(draws, uploaded, refused);
+            resident_drawn += draws;
+            resident_uploaded += uploaded;
+            resident_refused += refused;
+        }
         reuse_worked += worked;
         reuse_reused += reused;
     }

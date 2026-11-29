@@ -10,8 +10,10 @@
 #ifndef ENGINE_PC_SCENE_H
 #define ENGINE_PC_SCENE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
+#include <unordered_map>
 #include <vector>
 
 #include "raster.h"
@@ -72,6 +74,25 @@ void affine_product(const double *a, const double *b, double *out);
 constexpr uint32_t LENS_UNPAIRED_ROWS = 2;
 constexpr uint32_t LENS_ROWS = LENS_UNPAIRED_ROWS + SA_VIEWS + 1;
 constexpr uint32_t LENSES = (SA_VIEWS + 1) * LENS_ROWS;
+
+#ifdef SA_3DS
+/* the backend's resident area, a ring of size corners in GPU memory. upload
+ * writes count corners from slot, in a draw's own space, and returns false
+ * where it can't */
+/* a resident corner: the point in its draw's own space, its texture
+ * coordinate and its normal, which the backend's shader lights by the
+ * palette */
+struct LitCorner {
+    float at[3];
+    float uv[2];
+    float normal[3];
+};
+struct ResidentHost {
+    void *context = nullptr;
+    uint32_t size = 0;
+    bool (*upload)(void *context, uint32_t slot, const LitCorner *corners, uint32_t count) = nullptr;
+};
+#endif
 
 /* a triangle of the blend list. draw_z is its draw's depth and own_z is its
  * own, for finish()'s sort. the sort puts screen triangles over the rest,
@@ -139,6 +160,25 @@ public:
     /* diagnostic identity and camera of the scene that the raster takes */
     const sa_picture &picture() const { return picture_; }
     const float *world_to_view() const { return look(); }
+#ifdef SA_3DS
+    /* keep an opaque palette draw's corners resident in host's area, in the
+     * draw's own space, and give the batches that name them and its matrix
+     * in place of placed corners. null turns it off */
+    void resident(const ResidentHost *host) { resident_host_ = host; }
+    /* a resident batch's matrix, its object to world, 3 rows of 4 */
+    const float *resident_world(uint16_t index) const { return resident_worlds_[index].m; }
+    /* its light in its own space, and its palette, as light.w */
+    const float *resident_light(uint16_t index) const { return resident_worlds_[index].light; }
+    /* the draws given resident, the corners uploaded and the draws that went
+     * as placed corners as the area couldn't take them, since the last call */
+    void resident_counts(uint64_t &draws, uint64_t &uploaded, uint64_t &refused)
+    {
+        draws = resident_draws_;
+        uploaded = resident_uploaded_;
+        refused = resident_refused_;
+        resident_draws_ = resident_uploaded_ = resident_refused_ = 0;
+    }
+#endif
 
 private:
     void points_room(uint32_t points, bool intensity = false,
@@ -171,6 +211,47 @@ private:
     void lines(const sa_triangles &t, const sa_point *points,
                const State &state);
 
+#ifdef SA_3DS
+    bool resident_draw(const sa_draw &d, const MeshView &mesh,
+                       const sa_material *materials, const uint32_t *textures,
+                       const sa_shade &shade, const float light[3]);
+    /* all a resident draw's corners read: its mesh, tint, materials,
+     * textures and shade. its light and palettes go to the shader with each
+     * draw, so light and palettes stay 0 */
+    struct ResidentKey {
+        uint64_t serial;
+        uint64_t materials;
+        uint64_t palettes;
+        int32_t light[3];
+        uint32_t tint;
+        uint32_t points;
+        uint32_t meshsets;
+        uint8_t shade[sizeof(sa_shade) - offsetof(sa_shade, ambient)];
+    };
+    struct ResidentEntry {
+        ResidentKey key;
+        uint64_t at; /* the ring's corner it starts at, ever rising */
+        uint32_t count;
+        std::vector<Batch> batches; /* first from the entry's start */
+    };
+    struct ResidentWorld {
+        float m[12];
+        float light[4];
+    };
+    const ResidentHost *resident_host_ = nullptr;
+    bool baking_ = false;
+    std::unordered_map<uint64_t, ResidentEntry> residents_;
+    std::vector<ResidentWorld> resident_worlds_;
+    uint64_t resident_at_ = 0; /* the ring's next corner, ever rising */
+    /* the earliest corner of an entry the open picture draws: no upload
+     * may pass over it */
+    uint64_t resident_used_from_ = UINT64_MAX;
+    std::vector<Vertex> bake_vertices_;
+    std::vector<uint32_t> bake_points_; /* each baked corner's point */
+    std::vector<LitCorner> bake_lit_;
+    std::vector<Batch> bake_batches_;
+    uint64_t resident_draws_ = 0, resident_uploaded_ = 0, resident_refused_ = 0;
+#endif
     uint32_t blend_ = SA_PC_BLEND_PIXEL;
     sa_picture picture_{};
     std::vector<Lens> lenses_; /* the picture's own, then those given */

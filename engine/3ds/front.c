@@ -86,6 +86,12 @@ int sa3ds_antialias = -1;
  * frames into two pictures, its logic still at 30. settings.txt's "fps 30"
  * keeps one picture a frame */
 int sa3ds_fps = 60;
+/* the resident area's draws (backend.cpp), which settings.txt's "resident 1"
+ * turns on */
+int sa3ds_resident;
+/* the backend's grouping of opaque batches by state (backend.cpp), which
+ * settings.txt's "batchsort 0" turns off */
+int sa3ds_batch_sort = 1;
 
 /* Azahar's and Citra's own system information, which a console has none of */
 static int emulated(void)

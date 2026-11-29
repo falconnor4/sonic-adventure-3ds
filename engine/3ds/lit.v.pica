@@ -1,0 +1,59 @@
+; the 3DS backend's shader for a resident draw lit by its palette: its
+; corners lie in the draw's own space with their normals, and place's four
+; rows carry them into clip space as draw.v.pica's do (backend.cpp's
+; set_resident_place). the palette's entry is the dot of the normal with
+; light, the light in the draw's own space, as pc::Scene lights a point:
+; floor(dot * 127.5 + 127.5), held to 0 to 255. the entry and light.w, the
+; palette's row in the palette texture, go out as the second texture
+; coordinate, which the combiner takes the point's color from. eye moves
+; the corner across the picture as draw.v.pica's does
+
+; Uniforms
+.fvec eye
+.fvec place[4]
+.fvec light
+
+; 127.5, 0, 255 and 1/256, then 1 and 0.5
+.constf scale(127.5, 0.0, 255.0, 0.00390625)
+.constf one(1.0, 0.5, 0.0, 0.0)
+
+; Inputs
+.alias inpos v0
+.alias intex v1
+.alias innrm v2
+
+; Outputs
+.out outpos position
+.out outtex texcoord0
+.out outpal texcoord1
+.out outclr color
+
+.proc main
+	mov r4.xyz, inpos
+	mov r4.w, one.x
+	dp4 r0.x, place[0], r4
+	dp4 r0.y, place[1], r4
+	dp4 r0.z, place[2], r4
+	dp4 r0.w, place[3], r4
+	mov r1, eye
+	add r2.x, r0.w, -r1.y
+	mul r2.x, r2.x, r1.x
+	add r0.y, r0.y, -r2.x
+	mov outpos, r0
+	mov outtex, intex
+	; the entry: the dot scaled to 0 to 255 and floored
+	dp3 r3.x, light, innrm
+	mul r3.x, scale.x, r3.x
+	add r3.x, scale.x, r3.x
+	max r3.x, scale.y, r3.x
+	min r3.x, scale.z, r3.x
+	flr r3.x, r3.x
+	; its texel's middle, across 256, and the palette's row
+	add r3.x, one.y, r3.x
+	mul r3.x, scale.w, r3.x
+	mov r3.y, light.w
+	mov r3.zw, scale.yy
+	mov outpal, r3
+	mov outclr, one.xxxx
+	end
+.end

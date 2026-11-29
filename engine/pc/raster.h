@@ -52,6 +52,10 @@ constexpr uint32_t BATCH_SPRITE_2D = 1024;
 constexpr uint32_t BATCH_BOUNDED_WORLD = 2048;
 /* Stored mesh UVs need neither shifting nor rejection by the 3DS guard. */
 constexpr uint32_t BATCH_BOUNDED_UV = 4096;
+/* the 3DS's: a batch whose corners lie resident in the backend's area, in
+ * its draw's own space. first is the area's corner, and the state's reserved
+ * word the draw's matrix, Scene::resident_world's index */
+constexpr uint32_t BATCH_RESIDENT = 8192;
 
 /* how a batch samples its texture. the low two bits hold an SA_FILTER_
  * value. SAMPLE_ADJUST holds the mipmap's D adjust as a material's mip_bias

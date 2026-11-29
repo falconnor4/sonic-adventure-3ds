@@ -1,6 +1,7 @@
 #include "scene.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <algorithm>
@@ -519,6 +520,17 @@ bool Scene::replay(uint64_t key, const sa_draw &d, const sa_shade &shade)
 
 void Scene::begin(const sa_picture &picture)
 {
+#ifdef SA_3DS
+    resident_worlds_.clear();
+    resident_used_from_ = UINT64_MAX;
+    /* forget entries the ring has passed over, now and then */
+    if (resident_host_ != nullptr && residents_.size() > 4096) {
+        for (auto at = residents_.begin(); at != residents_.end();) {
+            at = resident_at_ > at->second.at + resident_host_->size ? residents_.erase(at)
+                                                                      : std::next(at);
+        }
+    }
+#endif
     if (reuse_) {
         /* the picture past keeps its draws for this one to take */
         std::swap(last_vertices_, vertices_);
@@ -703,6 +715,149 @@ void Scene::draw(const sa_draw &d, const MeshView &mesh,
            lights != nullptr ? &turned : nullptr);
 }
 
+#ifdef SA_3DS
+/* an opaque palette draw's corners from the resident area: on a miss they
+ * are made once, as placed() makes them, but under the identity and with
+ * the light in the draw's own space, which gives the same palette colors.
+ * the draw then names them and its matrix. it returns false, and leaves the
+ * draw to placed(), where a meshset blends or takes an env map, or where the
+ * area can't hold the corners */
+bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
+                          const sa_material *materials, const uint32_t *textures,
+                          const sa_shade &shade, const float light[3])
+{
+    const uint8_t *scan = mesh.sets;
+
+    for (uint32_t set = 0; set < mesh.meshsets; set++) {
+        sa_meshset head;
+
+        memcpy(&head, scan, sizeof head);
+        /* the shader gives each point its palette's color: a constant or
+         * white material's corners take others */
+        if (materials[head.material].flags &
+            (SA_MAT_BLEND | SA_MAT_ENV | SA_MAT_CONSTANT | SA_MAT_WHITE)) {
+            return false;
+        }
+        scan += meshset_bytes(head);
+    }
+    if (resident_worlds_.size() >= UINT16_MAX || mesh.normals == nullptr) {
+        return false;
+    }
+    ResidentKey key;
+    bool nearest = false;
+#ifdef __arm__
+    uint32_t control;
+
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(control));
+    nearest = (control & (3U << 22)) == 0;
+#endif
+
+    memset(&key, 0, sizeof key);
+    key.serial = mesh.serial;
+    key.materials = hash_bytes(0xcbf29ce484222325ULL, materials,
+                               mesh.materials * sizeof *materials);
+    key.materials = hash_bytes(key.materials, textures, mesh.materials * sizeof *textures);
+    /* the corners hold no color: the light and the palettes go to the
+     * shader with each draw */
+    (void)nearest;
+    key.tint = d.tint;
+    key.points = mesh.count;
+    key.meshsets = mesh.meshsets;
+    memcpy(key.shade, &shade.ambient, sizeof key.shade);
+    uint64_t id = hash_bytes(0xcbf29ce484222325ULL, &key, sizeof key);
+    const uint32_t size = resident_host_->size;
+    auto found = residents_.find(id);
+    ResidentEntry *entry = nullptr;
+
+    if (found != residents_.end() && memcmp(&found->second.key, &key, sizeof key) == 0 &&
+        resident_at_ <= found->second.at + size) {
+        entry = &found->second;
+    }
+    if (entry == nullptr) {
+        static const float identity[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        sa_draw there = d;
+        sa_shade lit = shade;
+        uint32_t triangles = triangle_count_;
+
+        memcpy(there.object_to_world, identity, sizeof identity);
+        memcpy(lit.light, light, sizeof lit.light);
+        bake_vertices_.clear();
+        bake_batches_.clear();
+        bake_points_.clear();
+        std::swap(vertices_, bake_vertices_);
+        std::swap(batches_, bake_batches_);
+        baking_ = true;
+        placed(there, mesh, materials, textures, lit, nullptr);
+        baking_ = false;
+        std::swap(vertices_, bake_vertices_);
+        std::swap(batches_, bake_batches_);
+        triangle_count_ = triangles;
+        uint32_t count = static_cast<uint32_t>(bake_vertices_.size());
+        uint64_t at = resident_at_;
+        uint32_t slot = static_cast<uint32_t>(at % size);
+
+        if (count == 0 || count > size) {
+            resident_refused_++;
+            return false;
+        }
+        if (slot + count > size) {
+            at += size - slot;
+            slot = 0;
+        }
+        /* an upload never passes over an entry the open picture draws */
+        if (resident_used_from_ != UINT64_MAX && at + count > resident_used_from_ + size) {
+            resident_refused_++;
+            return false;
+        }
+        if (bake_points_.size() != count) {
+            resident_refused_++;
+            return false;
+        }
+        bake_lit_.resize(count);
+        for (uint32_t i = 0; i < count; i++) {
+            const Vertex &v = bake_vertices_[i];
+            const float *n = &mesh.normals[bake_points_[i] * 3];
+            LitCorner &out = bake_lit_[i];
+
+            memcpy(out.at, v.at, sizeof out.at);
+            memcpy(out.uv, v.uv, sizeof out.uv);
+            memcpy(out.normal, n, sizeof out.normal);
+        }
+        if (!resident_host_->upload(resident_host_->context, slot, bake_lit_.data(), count)) {
+            resident_refused_++;
+            return false;
+        }
+        resident_at_ = at + count;
+        resident_uploaded_ += count;
+        ResidentEntry &made = residents_[id];
+
+        made.key = key;
+        made.at = at;
+        made.count = count;
+        made.batches = bake_batches_;
+        entry = &made;
+    }
+    ResidentWorld world;
+    uint32_t slot = static_cast<uint32_t>(entry->at % size);
+
+    memcpy(world.m, d.object_to_world, sizeof world.m);
+    memcpy(world.light, light, 3 * sizeof(float));
+    world.light[3] = static_cast<float>(shade.palette & 7);
+    resident_worlds_.push_back(world);
+    for (const Batch &made : entry->batches) {
+        Batch out = made;
+
+        out.state.flags |= BATCH_RESIDENT;
+        out.state.reserved = static_cast<uint16_t>(resident_worlds_.size() - 1);
+        out.first = slot + made.first;
+        batches_.push_back(out);
+    }
+    resident_used_from_ = std::min(resident_used_from_, entry->at);
+    resident_draws_++;
+    return true;
+}
+#endif
+
 void Scene::placed(const sa_draw &d, const MeshView &mesh,
                    const sa_material *materials, const uint32_t *textures,
                    const sa_shade &shade, const sa_lights *lights)
@@ -753,10 +908,22 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
             scan += meshset_bytes(head);
         }
     }
+#ifdef SA_3DS
+    /* an opaque palette draw goes resident, its colors made by the shader
+     * from its light, whichever way it turns */
+    if (resident_host_ != nullptr && !baking_ && want_palette && !want_env &&
+        mesh.serial != 0 &&
+        resident_draw(d, mesh, materials, textures, shade, light)) {
+        return;
+    }
+    bool baking = baking_;
+#else
+    bool baking = false;
+#endif
     uint64_t key = 0;
     Placing placing{};
 
-    if (reuse_ && mesh.serial != 0) {
+    if (reuse_ && !baking && mesh.serial != 0) {
         key = key_of(d, mesh, materials, textures, shade, lights, want_env);
         if (replay(key, d, shade)) {
             return;
@@ -985,6 +1152,13 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                     }
                 }
             }
+#ifdef SA_3DS
+            if (baking_ && !blended) {
+                bake_points_.push_back(corners[c]);
+                bake_points_.push_back(corners[c + 1]);
+                bake_points_.push_back(corners[c + 2]);
+            }
+#endif
             if (blended) {
                 BlendTriangle &t = blend_list_[blend_first + c / 3];
 

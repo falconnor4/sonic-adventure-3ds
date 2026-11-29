@@ -213,6 +213,14 @@ void native_vsync(void)
                        (unsigned long)sa3ds_scene_peaks[4]);
             memset(sa3ds_scene_peaks, 0, sizeof sa3ds_scene_peaks);
             sa1_names_report();
+            extern void sa3ds_resident_counts(uint64_t out[3]);
+            uint64_t resident[3];
+
+            sa3ds_resident_counts(resident);
+            native_log("sa3ds: resident draws %.1f a vsync, %llu corners uploaded, %llu draws "
+                       "placed as the area couldn't take them",
+                       resident[0] / 600.0, (unsigned long long)resident[1],
+                       (unsigned long long)resident[2]);
             extern uint32_t sa3ds_arena_most;
             native_log("sa3ds: a picture's arena held at most %lu bytes of %lu",
                        (unsigned long)sa3ds_arena_most, (unsigned long)SA_3DS_ARENA);
@@ -513,6 +521,14 @@ static void read_settings(void)
             extern int sa3ds_fps;
 
             sa3ds_fps = n == 60 ? 60 : 30;
+        } else if (sscanf(line, "batchsort %d", &n) == 1) {
+            extern int sa3ds_batch_sort;
+
+            sa3ds_batch_sort = n != 0;
+        } else if (sscanf(line, "resident %d", &n) == 1) {
+            extern int sa3ds_resident;
+
+            sa3ds_resident = n != 0;
         } else if (sscanf(line, "aa %d", &n) == 1) {
             extern int sa3ds_antialias;
 
