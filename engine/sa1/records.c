@@ -1176,6 +1176,18 @@ static void snap_palettes(void)
 uint32_t sa3ds_palette_versions;
 #endif
 
+/* each start and return of a task's callback (native_task_step and _draw):
+ * any game code may run between two that differ. palettes_seen is the run of
+ * the act's land task its compares below were made in, palettes_blocks the
+ * palette blocks of PALETTE_WORDS they found the snapshot to hold, the
+ * ninth the unlit offsets' first block, and palettes_offsets the unlit
+ * offsets so found */
+static uint32_t task_runs;
+static const struct task *scene_task; /* the land's task, defined below */
+static uint32_t palettes_seen = UINT32_MAX;
+static uint32_t palettes_blocks;
+static size_t palettes_offsets;
+
 static void palettes_drawn(uint32_t palette, int32_t points, int specular)
 {
     enum { PALETTE_WORDS = SA_CAP_PALETTE_ENTRIES * 2 };
@@ -1185,8 +1197,20 @@ static void palettes_drawn(uint32_t palette, int32_t points, int specular)
                      : points > SA_CAP_UNLIT_OFFSETS ? SA_CAP_UNLIT_OFFSETS
                                                      : (size_t)points;
 
+    /* the blocks the draw reads, palette and, where specular, the next */
+    uint32_t blocks = (1U << palette) | (specular ? 1U << (palette + 1) : 0);
+    /* the act's land task draws its entries one after another with nothing
+     * but its matrices and draws between them (src/collision/world.c's
+     * world_land_run and world_land_draw), and no draw writes a color. so
+     * within one run of it, what a compare found holds for the next draw */
+    int land = scene_task != NULL && sa1_step_task == scene_task;
+
     _Static_assert(sizeof sa1_live_colors[0] == 4,
                    "the layer's colors aren't words");
+    if (land && palettes_seen == task_runs && (palettes_blocks & blocks) == blocks &&
+        palettes_offsets >= offsets) {
+        return;
+    }
     if (!words_same(&palettes_words[from], &sa1_live_colors[from],
                      (specular ? 2 : 1) * PALETTE_WORDS) ||
         !words_same(&palettes_words[unlit], &sa1_live_colors[unlit],
@@ -1195,6 +1219,22 @@ static void palettes_drawn(uint32_t palette, int32_t points, int specular)
         sa3ds_palette_versions++;
 #endif
         snap_palettes();
+        /* the snapshot now holds every word */
+        blocks = 0x1ffU;
+        offsets = SA_CAP_UNLIT_OFFSETS;
+    }
+    if (land) {
+        if (palettes_seen != task_runs) {
+            palettes_seen = task_runs;
+            palettes_blocks = 0;
+            palettes_offsets = 0;
+        }
+        palettes_blocks |= blocks;
+        palettes_offsets = offsets > palettes_offsets ? offsets : palettes_offsets;
+        /* the ninth block is the unlit offsets' first */
+        if (palettes_offsets >= PALETTE_WORDS) {
+            palettes_blocks |= 1U << 8;
+        }
     }
 }
 
@@ -1449,12 +1489,14 @@ void native_task_step(struct task *task, void (*step)(struct task *task))
 {
     struct task *outer = sa1_step_task;
 
+    task_runs++;
     sa1_step_task = task;
 #ifdef SA_3DS
     if (sa3ds_task_profile) sa3ds_profile_task_run(task, step, 0);
     else
 #endif
     present_run(task, step);
+    task_runs++;
     sa1_step_task = outer;
 }
 
@@ -1467,12 +1509,14 @@ void native_task_draw(struct task *task, void (*draw)(struct task *task))
     if (recording) {
         (void)serial_of(task);
     }
+    task_runs++;
     sa1_step_task = task;
 #ifdef SA_3DS
     if (sa3ds_task_profile) sa3ds_profile_task_run(task, draw, 1);
     else
 #endif
     present_draw(task, draw);
+    task_runs++;
     sa1_step_task = outer;
 }
 
@@ -1904,7 +1948,6 @@ static uint32_t parts_drawn_count;
  * scene's name */
 static int scene_stays;
 static uint32_t scene_name;
-static const struct task *scene_task; /* the land's task */
 
 static uint32_t part_home(const NJS_MODEL *model)
 {
