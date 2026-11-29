@@ -311,10 +311,14 @@ $(NATIVE)/obj/engine/sa1/movie.o: $(PL_MPEG_FETCHED)
 # The adapter takes the game's rounding as the game's own C does, where it
 # decides state a later draw reads. On Windows it takes none of Microsoft's
 # old names, as mingw's string.h declares strupr, and ninja.h Ninja's own
+# The host's C library comes ahead of the SDK's headers. Nix's clang adds its
+# glibc with -idirafter too, after ours, so the SDK's stdio.h would win.
+NATIVE_LIBC := $(patsubst %/stdio.h,%,$(firstword $(filter %/stdio.h,$(shell \
+	$(NATIVE_CC) $(NATIVE_ARCH) $(NATIVE_SYSTEM) -xc -M -include stdio.h /dev/null 2>/dev/null))))
 NATIVE_SA1_CFLAGS := $(NATIVE_ARCH) $(NATIVE_SYSTEM) $(if $(NATIVE_WINDOWS),-DNO_OLDNAMES) \
 	-DNATIVE_DOMAIN=$(NATIVE_DOMAIN)ULL -std=gnu17 -O2 -g -fms-extensions \
 	-fno-strict-aliasing -ffp-contract=off -frounding-math \
-	-DNONMATCHING -include engine/native/prelude.h -idirafter sdk/include -Isdk -Isrc -Iengine/native -Iengine/sa1 \
+	-DNONMATCHING -include engine/native/prelude.h $(addprefix -idirafter ,$(NATIVE_LIBC)) -idirafter sdk/include -Isdk -Isrc -Iengine/native -Iengine/sa1 \
 	-I$(ENGINE_INCLUDE) $(PLAY_MATH_INCLUDE) \
 	-I$(dir $(PL_MPEG))
 # It reads Ninja's models and motions as the game lays them out, in the SH-4's
@@ -465,7 +469,9 @@ $(NATIVE)/stubs.c: $(NATIVE_LINK_OBJ) engine/tools/stubs.py engine/native/stubs.
 		$(foreach i,advertise b_robo b_e101_r loader,config/$i/splits.txt) $(NATIVE_LINKED) $(NATIVE_EXPLORED)
 	@$(call status,stubs,$@)
 	$(Q)NM=$(NATIVE_NM) python3 engine/tools/stubs.py $@ $(NATIVE_LINK_OBJ) --aliases $(NATIVE)/aliases.txt \
-		--base $(NATIVE_DOMAIN) $(if $(NATIVE_WINDOWS),--libraries $(NATIVE_LIBRARIES)) $(NATIVE_EXPLORING)
+		--base $(NATIVE_DOMAIN) --libraries $(if $(NATIVE_WINDOWS),$(NATIVE_LIBRARIES),$(NATIVE_HOST_LIBRARIES)) $(NATIVE_EXPLORING)
+# Linux's C library, where the compiler finds it, which on Nix is no /lib
+NATIVE_HOST_LIBRARIES = $(foreach i,libc.so.6 libm.so.6,$(shell $(NATIVE_CC) -print-file-name=$i))
 # Windows' C library: the UCRT's, mingw's, its POSIX clocks' and compiler-rt's
 NATIVE_LIBRARIES = $(addprefix $(LLVM_MINGW)/x86_64-w64-mingw32/lib/,libucrt.a libmingwex.a libmingw32.a \
 	libwinpthread.a libkernel32.a) $(wildcard $(LLVM_MINGW)/lib/clang/*/lib/windows/libclang_rt.builtins-x86_64.a)
