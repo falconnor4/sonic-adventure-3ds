@@ -28,7 +28,7 @@
 uint64_t sa3ds_ticks_capture[4];
 /* within the models': the state and the matrix, the part, the model's draw,
  * and shape_of */
-uint64_t sa3ds_ticks_model_parts[8];
+uint64_t sa3ds_ticks_model_parts[12];
 #define CAPTURE_TICK() sa3ds_profile_tick()
 #endif
 
@@ -511,11 +511,22 @@ static struct table shades = {.kind = SA_REC_SHADE};
 
 /* Only the model pointer, hash and record id are memoized. Geometry stays
  * in the sink's existing immutable snapshot, borrowed for this call alone. */
+/* each start and return of a task's callback (native_task_step and _draw):
+ * any game code may run between two that differ. the act's land task draws
+ * its entries with nothing but its matrices and draws between them
+ * (src/collision/world.c's world_land_run and world_land_draw), and no draw
+ * writes a model or a color */
+static uint32_t task_runs;
+static const struct task *scene_task; /* the land's task */
+
 #define MESH_MEMOS 512
 static struct {
     uint64_t hash;
     const NJS_MODEL *model;
     uint32_t id;
+    /* the run of the land's task that found the model's bytes the hash's,
+     * or 0: within it a draw of the model takes the hash as it stands */
+    uint32_t run;
 } mesh_memos[MESH_MEMOS];
 static native_mesh_snapshot mesh_snapshot;
 static uint32_t snapshot_checks, snapshot_matches;
@@ -630,6 +641,28 @@ static uint32_t mesh_of(const NJS_MODEL *model)
     uint32_t snapshot_bytes = 0;
     const uint8_t *snapshot = NULL;
 
+    int land = scene_task != NULL && sa1_step_task == scene_task && task_runs != 0;
+
+    if (mesh_snapshot && land) {
+        memo = mesh_memo_slot(model);
+        if (mesh_memos[memo].model == model && mesh_memos[memo].run == task_runs) {
+            /* the land's run named it already, so the name stands */
+            if (!table_name(&meshes, mesh_memos[memo].hash, &id)) {
+#ifdef SA_3DS
+                sa3ds_ticks_capture[1] += CAPTURE_TICK() - hashing;
+#endif
+                return id;
+            }
+            /* a name the run lost goes as any new one does */
+            (void)model_hash(model, sizes);
+            sa_cap_mesh again = {.mesh = id, .format = SA_MESH_NINJA_INLINE};
+
+            emit(SA_CAP_MESH, &again, sizeof again, mesh_bytes,
+                 (uint32_t)model_bytes(model, sizes, mesh_bytes));
+            mesh_memos[memo].id = id;
+            return id;
+        }
+    }
     if (mesh_snapshot) {
         memo = mesh_memo_slot(model);
         if (mesh_memos[memo].model == model) {
@@ -662,6 +695,7 @@ static uint32_t mesh_of(const NJS_MODEL *model)
         mesh_memos[memo].model = model;
         mesh_memos[memo].hash = hash;
         mesh_memos[memo].id = id;
+        mesh_memos[memo].run = land ? task_runs : 0;
     }
     return id;
 }
@@ -1182,8 +1216,6 @@ uint32_t sa3ds_palette_versions;
  * palette blocks of PALETTE_WORDS they found the snapshot to hold, the
  * ninth the unlit offsets' first block, and palettes_offsets the unlit
  * offsets so found */
-static uint32_t task_runs;
-static const struct task *scene_task; /* the land's task, defined below */
 static uint32_t palettes_seen = UINT32_MAX;
 static uint32_t palettes_blocks;
 static size_t palettes_offsets;
@@ -1864,7 +1896,14 @@ static int model_draw(const NJS_MODEL *model, uint8_t mode,
         records_refused++;
         return 0;
     }
+#ifdef SA_3DS
+    uint64_t named_at = CAPTURE_TICK();
+#endif
     mesh = mesh_of(model);
+#ifdef SA_3DS
+    uint64_t meshed_at = CAPTURE_TICK();
+    sa3ds_ticks_model_parts[8] += meshed_at - named_at;
+#endif
     if (mesh == SA_CAP_NONE) {
         return 0;
     }
@@ -1880,6 +1919,10 @@ static int model_draw(const NJS_MODEL *model, uint8_t mode,
             material_as_drawn(&model->mats[i], mode, state, specular));
         keys[i] = materials.named;
     }
+#ifdef SA_3DS
+    uint64_t listed_at = CAPTURE_TICK();
+    sa3ds_ticks_model_parts[9] += listed_at - meshed_at;
+#endif
     if (mode == SA_SHADE_RAMP) {
         sa1_easy_light(light, &shade.ambient, &shade.diffuse);
     } else if (mode == SA_SHADE_LINEAR) {
@@ -1905,6 +1948,10 @@ static int model_draw(const NJS_MODEL *model, uint8_t mode,
     reads->list = lists.named;
     draw->tint = argb(c->a, c->r, c->g, c->b);
     draw->shade = shade_of(shade);
+#ifdef SA_3DS
+    sa3ds_ticks_model_parts[10] += CAPTURE_TICK() - listed_at;
+    sa3ds_ticks_model_parts[11] += count;
+#endif
     return 1;
 }
 

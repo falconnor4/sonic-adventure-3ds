@@ -245,7 +245,7 @@ void native_vsync(void)
         if (sa3ds_profile) {
             /* the GPU's submission by part (backend.cpp) */
             extern uint64_t sa3ds_ticks_begin, sa3ds_ticks_parts[5], sa3ds_ticks_meshes;
-            extern uint64_t sa3ds_ticks_capture[4], sa3ds_ticks_model_parts[8];
+            extern uint64_t sa3ds_ticks_capture[4], sa3ds_ticks_model_parts[12];
 
             native_log("sa3ds: a model's capture: state and matrix %.2f (state %.2f, palettes "
                        "%.2f), part %.2f, the draw %.2f, shape %.2f; %.1f models a vsync, %.1f "
@@ -254,6 +254,10 @@ void native_vsync(void)
                        sa3ds_ticks_model_parts[5] * ms, sa3ds_ticks_model_parts[1] * ms,
                        sa3ds_ticks_model_parts[2] * ms, sa3ds_ticks_model_parts[3] * ms,
                        sa3ds_ticks_model_parts[6] / 600.0, sa3ds_ticks_model_parts[7] / 600.0);
+            native_log("sa3ds: a model's draw: mesh %.2f, materials %.2f (%.1f a vsync), list and "
+                       "shade %.2f",
+                       sa3ds_ticks_model_parts[8] * ms, sa3ds_ticks_model_parts[9] * ms,
+                       sa3ds_ticks_model_parts[11] / 600.0, sa3ds_ticks_model_parts[10] * ms);
             memset(sa3ds_ticks_model_parts, 0, sizeof sa3ds_ticks_model_parts);
 
             extern uint32_t sa3ds_palette_versions;
