@@ -455,6 +455,10 @@ static void read_settings(void)
             extern int sa3ds_drawing_thread;
 
             sa3ds_drawing_thread = n != 0;
+        } else if (sscanf(line, "voices %95s", keys) == 1) {
+            /* "voices japanese" plays the disc's own, where the US
+             * release's English voices lie beside it */
+            native_voices_english = strcmp(keys, "japanese") != 0;
         } else if (sscanf(line, "keys %95s", keys) == 1) {
             /* a script of keys, as the PC's --keys plays one: the pad's
              * record from it in place of the console's buttons */

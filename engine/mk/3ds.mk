@@ -557,13 +557,18 @@ $(3DS_CIA_ELF): $(3DS_ELF)
 3DS_CIA_ROMFS := $(3DS_DIR)/romfs-cia
 $(3DS_DIR)/romfs-cia.txt: $(3DS_ROMFS)/symbols.bin $(3DS_ROMFS)/programs.txt $(3DS_ROMFS)/textures.idx \
 		$(3DS_ROMFS)/textures.gpu $(3DS_MOVIES) \
-		$(NATIVE_DISC)/1ST_READ.BIN
+		$(NATIVE_DISC)/1ST_READ.BIN $(if $(US_FOUND),$(US_VOICES))
 	@$(call status,romfs,$(3DS_CIA_ROMFS))
 	$(Q)rm -rf $(3DS_CIA_ROMFS) && mkdir -p $(3DS_CIA_ROMFS)/disc
 	$(Q)cp -al $(3DS_ROMFS)/. $(3DS_CIA_ROMFS)/ 2>/dev/null || cp -a $(3DS_ROMFS)/. $(3DS_CIA_ROMFS)/
 	$(Q)cd $(NATIVE_DISC) && find . -type f ! -name 'track*' ! -iname '*.gdi' -print0 | \
 		xargs -0 sh -c 'cp -al --parents "$$@" $(abspath $(3DS_CIA_ROMFS))/disc 2>/dev/null || \
 			cp -a --parents "$$@" $(abspath $(3DS_CIA_ROMFS))/disc' copy
+	@# the US release's English voices and their map, where make us wrote
+	@# them, beside the disc's own, where the game finds them as disc files
+	$(Q)[ -z "$(US_FOUND)" ] || { cd $(US_DIR) && find . -type f -print0 | \
+		xargs -0 sh -c 'cp -al --parents "$$@" $(abspath $(3DS_CIA_ROMFS))/disc 2>/dev/null || \
+			cp -a --parents "$$@" $(abspath $(3DS_CIA_ROMFS))/disc' copy; }
 	@# each movie beside its SFD, split into its video and its sound
 	$(Q)cd $(3DS_CIA_ROMFS)/disc && find . -type f -iname '*.sfd' | while read -r sfd; do \
 		$(abspath $(3DS_MOVIES)) "$$(dirname "$$sfd")" "$$sfd" || exit 1; done

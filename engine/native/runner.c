@@ -357,8 +357,22 @@ static void fix_addresses(char **argv)
 }
 #endif
 
+/* the settings' lines for the disc: "disc DIR", "us DIR", the US release's
+ * files as engine/tools/usdisc.py writes them, and "voices english" or
+ * "voices japanese" */
 static int take_disc(const char *name, const char *value)
 {
+    if (strcmp(name, "us") == 0) {
+        native_disc_extra = native_memory(strdup(value), "the settings' US files");
+        return value[0] ? 1 : -1;
+    }
+    if (strcmp(name, "voices") == 0) {
+        if (strcmp(value, "english") != 0 && strcmp(value, "japanese") != 0) {
+            return -1;
+        }
+        native_voices_english = strcmp(value, "english") == 0;
+        return 1;
+    }
     if (strcmp(name, "disc") != 0) {
         return 0;
     }
@@ -510,6 +524,11 @@ int main(int argc, char **argv)
     }
     native_disc =
         front ? settings_disc ? settings_disc : NATIVE_BUILD_DISC : argv[1];
+#ifdef NATIVE_BUILD_US
+    if (native_disc_extra == NULL) {
+        native_disc_extra = NATIVE_BUILD_US;
+    }
+#endif
     if (!(first = native_disc_file("1ST_READ.BIN"))) {
         snprintf(words, sizeof words,
                  "no disc at %s: %s%s names the directory that holds the "

@@ -157,11 +157,23 @@ static int find_nocase(const char *name, char *out, size_t size)
     return entry_nocase(path, name, out, size);
 }
 
+const char *native_disc_extra;
+int native_voices_english = 1;
+
 FILE *native_disc_file(const char *name)
 {
     char path[1024];
+    char folder[512];
 
-    return find_nocase(name, path, sizeof path) ? fopen(path, "rb") : NULL;
+    if (find_nocase(name, path, sizeof path)) {
+        return fopen(path, "rb");
+    }
+    if (native_disc_extra == NULL) {
+        return NULL;
+    }
+    snprintf(folder, sizeof folder, directory[0] ? "%s/%s" : "%s%s", native_disc_extra,
+             directory);
+    return entry_nocase(folder, name, path, sizeof path) ? fopen(path, "rb") : NULL;
 }
 
 uint32_t native_disc_file_id(const char *name)

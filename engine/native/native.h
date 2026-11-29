@@ -21,6 +21,13 @@ static inline void *native_widen(uint32_t reference)
 
 /* the disc's directory, as the runner was given it */
 extern const char *native_disc;
+/* a second directory that native_disc_file looks in for a file the disc
+ * lacks, laid out as the disc is: the US release's English voices, which
+ * engine/tools/usdisc.py writes. NULL for none */
+extern const char *native_disc_extra;
+/* nonzero to play the US release's English voices where the extra
+ * directory holds them; 0 for the disc's own Japanese. 1 by default */
+extern int native_voices_english;
 extern unsigned long native_vsyncs;
 /* the stage and act the run begins after the opening. the stage is -1 for
  * the menus */
