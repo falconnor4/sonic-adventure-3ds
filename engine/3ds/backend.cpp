@@ -111,7 +111,7 @@ uint32_t most_corners = MOST_CORNERS_NEW;
  * "resident 1" turns it on. with it, an Old 3DS's frame places fewer corners
  * of its own */
 constexpr uint32_t RESIDENT_CORNERS_NEW = 1U << 17;
-constexpr uint32_t RESIDENT_CORNERS_OLD = 1U << 16;
+constexpr uint32_t RESIDENT_CORNERS_OLD = 3U << 15;
 constexpr uint32_t MOST_CORNERS_OLD_RESIDENT = 1U << 14;
 uint32_t resident_corners = 0;
 constexpr uint32_t NO_VIEW = UINT32_MAX;
@@ -1653,6 +1653,14 @@ uint32_t sa3ds_underruns(void)
 
     audio_underruns_logged = now;
     return since;
+}
+
+extern "C" void sa3ds_resident_sizes(sa_engine *engine, uint32_t out[2])
+{
+    out[0] = out[1] = 0;
+    if (engine != nullptr && *static_cast<Backend **>(engine->backend) != nullptr) {
+        backend(*engine).scene.resident_sizes(out[0], out[1]);
+    }
 }
 
 extern "C" void sa3ds_resident_counts(uint64_t out[3])

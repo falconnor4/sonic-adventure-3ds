@@ -217,6 +217,14 @@ void native_vsync(void)
             uint64_t resident[3];
 
             sa3ds_resident_counts(resident);
+            {
+                extern void sa3ds_resident_sizes(sa_engine *engine, uint32_t out[2]);
+                uint32_t sizes[2];
+
+                sa3ds_resident_sizes(native_engine, sizes);
+                native_log("sa3ds: %lu resident entries, %lu bytes of heap for them",
+                           (unsigned long)sizes[0], (unsigned long)sizes[1]);
+            }
             native_log("sa3ds: resident draws %.1f a vsync, %llu corners uploaded, %llu draws "
                        "placed as the area couldn't take them",
                        resident[0] / 600.0, (unsigned long long)resident[1],
@@ -673,7 +681,8 @@ u32 __ctru_linear_heap_size = 12U << 20;
 #define HEAP_KEPT (48U << 20)
 
 /* an Old 3DS's split of its 64 MB (__system_allocateHeaps) */
-#define OLD_LINEAR (8U << 20)
+/* 9 MB: the resident draws' corners take 3 MB of it (backend.cpp) */
+#define OLD_LINEAR (9U << 20)
 #define OLD_HEAP_LEAST (24U << 20)
 
 /* libctru's, which this takes the place of: the heap and the linear heap

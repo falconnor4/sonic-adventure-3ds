@@ -164,13 +164,27 @@ public:
     /* keep an opaque palette draw's corners resident in host's area, in the
      * draw's own space, and give the batches that name them and its matrix
      * in place of placed corners. null turns it off */
-    void resident(const ResidentHost *host) { resident_host_ = host; }
+    void resident(const ResidentHost *host);
     /* a resident batch's matrix, its object to world, 3 rows of 4 */
     const float *resident_world(uint16_t index) const { return resident_worlds_[index].m; }
     /* its light in its own space, and its palette, as light.w */
     const float *resident_light(uint16_t index) const { return resident_worlds_[index].light; }
     /* the draws given resident, the corners uploaded and the draws that went
      * as placed corners as the area couldn't take them, since the last call */
+    /* the resident entries held, and the bytes their batches and the bake's
+     * lists take */
+    void resident_sizes(uint32_t &entries, uint32_t &bytes) const
+    {
+        size_t b = bake_vertices_.capacity() * sizeof(Vertex) +
+                   bake_lit_.capacity() * sizeof(LitCorner) +
+                   bake_points_.capacity() * 4 + bake_batches_.capacity() * sizeof(Batch);
+
+        for (const auto &e : residents_) {
+            b += sizeof e + e.second.batches.capacity() * sizeof(Batch) + 16;
+        }
+        entries = static_cast<uint32_t>(residents_.size());
+        bytes = static_cast<uint32_t>(b);
+    }
     void resident_counts(uint64_t &draws, uint64_t &uploaded, uint64_t &refused)
     {
         draws = resident_draws_;
@@ -239,6 +253,9 @@ private:
         float light[4];
     };
     const ResidentHost *resident_host_ = nullptr;
+    /* the vertices a picture's list takes at first: fewer go through it
+     * where the resident draws take most of a picture's corners */
+    uint32_t start_vertices_ = 0;
     bool baking_ = false;
     std::unordered_map<uint64_t, ResidentEntry> residents_;
     std::vector<ResidentWorld> resident_worlds_;

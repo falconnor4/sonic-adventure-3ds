@@ -276,7 +276,7 @@ void Scene::points_room(uint32_t points, bool intensity, bool normal, bool env)
 void Scene::open(uint32_t blend)
 {
     blend_ = blend;
-    vertices_.reserve(START_VERTICES);
+    vertices_.reserve(start_vertices_ != 0 ? start_vertices_ : START_VERTICES);
 #ifdef SA_3DS
     batches_.reserve(1U << 13);
 #else
@@ -541,8 +541,10 @@ void Scene::begin(const sa_picture &picture)
         runs_.clear();
         placings_.clear();
         keys_.clear();
-        if (vertices_.capacity() < START_VERTICES) {
-            vertices_.reserve(START_VERTICES);
+        uint32_t start = start_vertices_ != 0 ? start_vertices_ : START_VERTICES;
+
+        if (vertices_.capacity() < start) {
+            vertices_.reserve(start);
         }
         if (blend_list_.capacity() < START_BLENDS) {
             blend_list_.reserve(START_BLENDS);
@@ -716,6 +718,21 @@ void Scene::draw(const sa_draw &d, const MeshView &mesh,
 }
 
 #ifdef SA_3DS
+/* the resident draws take most of a picture's corners, so its own vertex
+ * lists start smaller: with them, Emerald Coast's busiest picture held 22194
+ * vertices with its blend list (Azahar's Old 3DS mode). a list still grows
+ * where a picture needs more */
+constexpr uint32_t RESIDENT_START_VERTICES = 1U << 15;
+
+void Scene::resident(const ResidentHost *host)
+{
+    resident_host_ = host;
+    start_vertices_ = host != nullptr ? RESIDENT_START_VERTICES : 0;
+    std::vector<Vertex>().swap(vertices_);
+    std::vector<Vertex>().swap(last_vertices_);
+    vertices_.reserve(start_vertices_ != 0 ? start_vertices_ : START_VERTICES);
+}
+
 /* an opaque palette draw's corners from the resident area: on a miss they
  * are made once, as placed() makes them, but under the identity and with
  * the light in the draw's own space, which gives the same palette colors.
