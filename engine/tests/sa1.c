@@ -49,6 +49,7 @@ void present_draw(struct task *task, void (*draw)(struct task *task))
 int frame_later_draws;
 Uint32 port_sprites_sent, port_draws_sent;
 Int port_wide_cover;
+Float port_wide_anchor;
 Int present_record(enum present_kind kind, const void *what, Int count, Int a,
                    Float pri, Uint32 attr)
 {
@@ -222,6 +223,8 @@ sa_result sa_audio_stream(sa_engine *engine, uint32_t stream, const void *data,
     heard.streams++;
     return SA_OK;
 }
+/* the disc's own voices and text: the tests read no US release's */
+int native_voices_english, native_text_english;
 /* any name opens the bytes a test gave, or no file where it gave none */
 static const uint8_t *disc_bytes;
 static size_t disc_size;

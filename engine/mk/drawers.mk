@@ -20,7 +20,7 @@ build/engine/tests/easy_sends: engine/tests/easy_sends.c engine/tests/host/easy_
 	$(Q)mkdir -p $(@D)
 	$(Q)$(NATIVE_CC) -std=gnu17 -O1 -g -ffp-contract=off -Wall -Wextra -Werror -Wno-pointer-to-int-cast \
 		-Wno-int-to-pointer-cast -fsanitize=undefined -fsanitize-trap=undefined -DNONMATCHING \
-		-include engine/native/prelude.h -isystem tools/sh4zam/include -idirafter sdk/include -I$(ENGINE_INCLUDE) \
+		-include engine/native/prelude.h -isystem tools/sh4zam/include $(SDK_HEADERS) -I$(ENGINE_INCLUDE) \
 		-Iengine/sa1 -Iengine/dc -I. -o $@ $<
 engine-test: engine-drawers
 engine-drawers: $(if $(DRAWERS_SH4ZAM),build/engine/tests/easy_sends)
