@@ -162,10 +162,11 @@ void sa3ds_screenshot(void)
             uint32_t game = native_fpu_host();
 
             fprintf(out, "vsync %lu\ntick %lu\nstep %lu\npictures %lu\nvertices %lu\n"
-                         "batches %lu\nvertices_hash %08lx\nview",
+                         "batches %lu\nvertices_hash %08lx\ngeometry_dropped_batches %lu\nview",
                     native_vsyncs, (unsigned long)info.tick, (unsigned long)info.step,
                     (unsigned long)info.pictures, (unsigned long)info.vertices,
-                    (unsigned long)info.batches, (unsigned long)info.vertices_hash);
+                    (unsigned long)info.batches, (unsigned long)info.vertices_hash,
+                    (unsigned long)info.geometry_dropped_batches);
             for (int i = 0; i < 12; i++) {
                 fprintf(out, " %.9g", (double)info.view[i]);
             }
@@ -314,6 +315,12 @@ void native_vsync(void)
                        "for their texture's places, %lu with them moved back",
                        (int)(peak * 100.0F), (unsigned long)dropped, (unsigned long)unsent,
                        (unsigned long)views, (unsigned long)uv_out, (unsigned long)moved);
+            uint32_t overflow_pictures, overflow_batches, corner_limit;
+
+            sa3ds_geometry_overflow(&overflow_pictures, &overflow_batches, &corner_limit);
+            native_log("sa3ds: geometry overflow: %lu pictures, %lu batches skipped, "
+                       "%lu corner limit", (unsigned long)overflow_pictures,
+                       (unsigned long)overflow_batches, (unsigned long)corner_limit);
             sa3ds_batch_counts(counts);
             native_log("sa3ds: draws %llu, textures bound %llu, combiners %llu, blends %llu, "
                        "depths %llu",
@@ -533,6 +540,10 @@ static void read_settings(void)
             extern int sa3ds_fps;
 
             sa3ds_fps = n == 60 ? 60 : 30;
+        } else if (sscanf(line, "corners %d", &n) == 1) {
+            extern int sa3ds_corner_limit;
+
+            sa3ds_corner_limit = n;
         } else if (sscanf(line, "batchsort %d", &n) == 1) {
             extern int sa3ds_batch_sort;
 

@@ -22,10 +22,13 @@ extern "C" {
  * scene's data, not which asynchronous display transfer a BMP observed */
 typedef struct sa_3ds_snapshot_info {
     uint32_t tick, step, pictures, vertices, batches, vertices_hash;
+    uint32_t geometry_dropped_batches;
     float view[12], project[4];
 } sa_3ds_snapshot_info;
 /* returns zero while no complete scene can be read without waiting */
 int sa_3ds_snapshot(sa_engine *engine, sa_3ds_snapshot_info *out);
+/* accumulated corner-buffer overflow counts since the previous report */
+void sa3ds_geometry_overflow(uint32_t *pictures, uint32_t *batches, uint32_t *limit);
 
 /* nonzero where the backend plays sound, and where it shows 16:9: the top
  * screen's 400 by 240 is wider than 4:3 */

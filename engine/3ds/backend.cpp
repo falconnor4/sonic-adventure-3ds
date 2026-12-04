@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <new>
 #include <string>
 #include <vector>
@@ -73,7 +74,7 @@ extern "C" LightLock sa3ds_engine_lock;
 extern "C" int game_mode;
 /* settings.txt's "aa 0" draws the top screen without its supersampling, and
  * "fps 30" holds the game at one picture a frame (front.c) */
-extern "C" int sa3ds_antialias, sa3ds_fps, sa3ds_resident, sa3ds_batch_sort;
+extern "C" int sa3ds_antialias, sa3ds_fps, sa3ds_resident, sa3ds_batch_sort, sa3ds_corner_limit;
 uint64_t merged_batches;
 
 /* State binding remains citro3d's; only the fixed array-draw packet is
@@ -112,7 +113,11 @@ uint32_t most_corners = MOST_CORNERS_NEW;
  * of its own */
 constexpr uint32_t RESIDENT_CORNERS_NEW = 1U << 17;
 constexpr uint32_t RESIDENT_CORNERS_OLD = 3U << 15;
-constexpr uint32_t MOST_CORNERS_OLD_RESIDENT = 1U << 14;
+/* the frame's own corners still carry every blend, sprite and draw the
+ * resident area can't: with resident lighting on, Emerald Coast's busiest
+ * picture held 22194 with its blend list, and 16384 cut Sonic's face and the
+ * palms from the draw list's end */
+constexpr uint32_t MOST_CORNERS_OLD_RESIDENT = 1U << 15;
 uint32_t resident_corners = 0;
 constexpr uint32_t NO_VIEW = UINT32_MAX;
 /* the most materials a draw's list may hold */
@@ -184,6 +189,7 @@ struct Backend {
     /* most_corners of them for the frame, then resident_corners of the
      * resident area, in linear memory */
     Corner *corners = nullptr;
+    uint32_t geometry_dropped_batches = 0; /* most recent picture */
     pc::ResidentHost resident;
     /* the resident draws' corners, resident_corners of them in linear
      * memory, their shader, and the palettes' base colors it reads, a row of
@@ -798,6 +804,10 @@ constexpr uint32_t CMDBUF_BYTES_OLD = C3D_DEFAULT_CMDBUF_SIZE * 5;
 constexpr float CMDBUF_FULL = 0.95F;
 uint32_t dropped_batches;
 float cmdbuf_peak;
+/* Distinct from the GPU command buffer: the frame's corner buffer can
+ * truncate the scene before any of those draw commands are emitted. */
+std::atomic<uint32_t> geometry_overflow_pictures{0};
+std::atomic<uint32_t> geometry_overflow_batches{0};
 /* the batches' draws and their state's changes since the log last read them:
  * draws, textures bound, combiners, blends, depths */
 uint64_t batch_counts[5];
@@ -1131,8 +1141,9 @@ void render(Backend &b)
         }
     }
     end_run();
-    for (const pc::Batch *grouped : order) {
-        const pc::Batch &batch = *grouped;
+    b.geometry_dropped_batches = 0;
+    for (auto at = order.cbegin(); at != order.cend(); ++at) {
+        const pc::Batch &batch = **at;
         bool screen = (batch.state.flags & pc::BATCH_SCREEN) != 0;
 
         if (batch.state.flags & pc::BATCH_RESIDENT) {
@@ -1140,6 +1151,10 @@ void render(Backend &b)
             continue;
         }
         if (sent + batch.count > most_corners) {
+            /* The entire suffix is skipped, including any resident or HUD batches. */
+            b.geometry_dropped_batches = static_cast<uint32_t>(order.cend() - at);
+            geometry_overflow_batches.fetch_add(b.geometry_dropped_batches, std::memory_order_relaxed);
+            geometry_overflow_pictures.fetch_add(1, std::memory_order_relaxed);
             break;
         }
         if (screen && play && (batch.state.flags & pc::BATCH_SPRITE_2D)) {
@@ -1310,6 +1325,11 @@ sa_result sa::backend_create(sa_engine &engine)
     AttrInfo_AddLoader(&b->attributes, 0, GPU_FLOAT, 4);
     AttrInfo_AddLoader(&b->attributes, 1, GPU_FLOAT, 2);
     AttrInfo_AddLoader(&b->attributes, 2, GPU_UNSIGNED_BYTE, 4);
+    /* settings.txt's "corners N", a test's: fewer frame corners, as the
+     * geometry-overflow check's positive control asks */
+    if (sa3ds_corner_limit > 0 && (uint32_t)sa3ds_corner_limit < most_corners) {
+        most_corners = (uint32_t)sa3ds_corner_limit;
+    }
     b->corners = static_cast<Corner *>(linearAlloc(most_corners * sizeof(Corner)));
     if (b->corners == nullptr) {
         return SA_ERR_FULL;
@@ -1628,6 +1648,7 @@ int sa_3ds_snapshot(sa_engine *engine, sa_3ds_snapshot_info *out)
     out->pictures = b.pictures;
     out->vertices = static_cast<uint32_t>(b.scene.vertices().size());
     out->batches = static_cast<uint32_t>(b.scene.batches().size());
+    out->geometry_dropped_batches = b.geometry_dropped_batches;
     memcpy(out->view, b.scene.world_to_view(), sizeof out->view);
     memcpy(out->project, picture.view.focal, 2 * sizeof(float));
     memcpy(out->project + 2, picture.view.center, 2 * sizeof(float));
@@ -1735,6 +1756,13 @@ void sa3ds_unsent(uint32_t *triangles, uint32_t *views, uint32_t *uv_out, uint32
     *uv_out = uv_unsent;
     *moved = uv_moved;
     unsent_triangles = unsent_views = uv_unsent = uv_moved = 0;
+}
+
+void sa3ds_geometry_overflow(uint32_t *pictures, uint32_t *batches, uint32_t *limit)
+{
+    *pictures = geometry_overflow_pictures.exchange(0, std::memory_order_relaxed);
+    *batches = geometry_overflow_batches.exchange(0, std::memory_order_relaxed);
+    *limit = most_corners;
 }
 
 float sa3ds_cmdbuf_peak(uint32_t *dropped)

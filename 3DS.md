@@ -156,6 +156,36 @@ frames warrant profiling [Sonic's animated trail copies](src/player/sonic.c).
 The short movement sample remains useful for comparing individual changes.
 It must not stand in for the full route, transitions, heavy actions or clear.
 
+### Emerald Coast geometry-overflow regression
+
+In a disposable Azahar profile with your usual disc data in place, select
+Old 3DS at stock clock. Copy `engine/tests/fixtures/emerald-face.settings.txt`
+to `sdmc/sa3ds/settings.txt` and `engine/tests/fixtures/emerald-face.keys`
+to `sdmc/sa3ds/audit.keys`. Start the 3DS build and let it run until
+`sa3ds/shots/000660.bmp` and its `.txt` sidecar exist. Do not give manual
+input. Run `python3 engine/tools/check_3ds_geometry.py PATH_TO_SDMC/sa3ds`.
+Check the BMP for Sonic's face and the palm fronds: the counter catches
+corner-buffer loss, not every visual difference or the exact GPU display
+transfer associated with a snapshot.
+
+For a positive control, use a fresh profile (or clear only the test's own
+logs and screenshots), add `resident 1` and `corners 16384` to the settings,
+and pass `--expect-overflow` to the checker. That restores the frame corner
+limit the first Old 3DS resident path had, whose overflow skipped Sonic's
+face and the palms from the draw list's end; the resident path now keeps
+32,768 frame corners. Check `resident 1` without `corners` the same way as
+the default run.
+
+`resident 1` is experimental and stays off by default. Its corners keep a
+draw's own coordinates, which the PICA200's 24-bit floats carry through the
+draw's matrix. Many land meshes hold world coordinates thousands of units
+out, so two coplanar layers lose their exact depth tie: at this test's
+vsync 660 the hotel and the road's edge lose the textured layer drawn over
+their lit base, and show untextured. The default path subtracts the camera
+on the CPU first and draws them as the Dreamcast does. The new
+`geometry overflow` log counts these separately from GPU command-buffer
+drops. A zero command-buffer drop count alone does not establish parity.
+
 ### Recording a route
 
 Use a fresh isolated emulator SD/profile and a copied card. `--data` is its

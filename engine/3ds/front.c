@@ -92,6 +92,9 @@ int sa3ds_resident;
 /* the backend's grouping of opaque batches by state (backend.cpp), which
  * settings.txt's "batchsort 0" turns off */
 int sa3ds_batch_sort = 1;
+/* settings.txt's "corners N": at most N corners a frame, for tests of the
+ * geometry-overflow counter. 0 keeps the console's own */
+int sa3ds_corner_limit;
 
 /* Azahar's and Citra's own system information, which a console has none of */
 static int emulated(void)
