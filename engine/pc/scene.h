@@ -80,12 +80,14 @@ constexpr uint32_t LENSES = (SA_VIEWS + 1) * LENS_ROWS;
  * writes count corners from slot, in a draw's own space, and returns false
  * where it can't */
 /* a resident corner: the point in its draw's own space, its texture
- * coordinate and its normal, which the backend's shader lights by the
- * palette */
+ * coordinate and its normal times LIT_NORMAL_SCALE, which the backend's
+ * shader lights by the palette. 28 bytes: the resident area shares the
+ * Old 3DS's linear memory with the textures */
+constexpr float LIT_NORMAL_SCALE = 16384.0F;
 struct LitCorner {
     float at[3];
     float uv[2];
-    float normal[3];
+    int16_t normal[4]; /* the fourth pads to a word */
 };
 struct ResidentHost {
     void *context = nullptr;

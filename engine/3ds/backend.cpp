@@ -112,7 +112,9 @@ uint32_t most_corners = MOST_CORNERS_NEW;
  * "resident 1" turns it on. with it, an Old 3DS's frame places fewer corners
  * of its own */
 constexpr uint32_t RESIDENT_CORNERS_NEW = 1U << 17;
-constexpr uint32_t RESIDENT_CORNERS_OLD = 3U << 15;
+/* 65536 of 28 bytes: 98304 left too little linear memory for the textures
+ * Emerald Coast loads as its hotel comes into view */
+constexpr uint32_t RESIDENT_CORNERS_OLD = 1U << 16;
 /* the frame's own corners still carry every blend, sprite and draw the
  * resident area can't: with resident lighting on, Emerald Coast's busiest
  * picture held 22194 with its blend list, and 16384 cut Sonic's face and the
@@ -578,7 +580,6 @@ bool resident_upload(void *context, uint32_t slot, const pc::LitCorner *corners,
         /* the PICA200's 24-bit floats take a point and a normal this side
          * of 2^40, and a texture coordinate inside UV_SPAN */
         if (!sendable(c.at[0], c.at[1], c.at[2]) ||
-            !sendable(c.normal[0], c.normal[1], c.normal[2]) ||
             !(fabsf(c.uv[0]) < UV_FAR && fabsf(c.uv[1]) < UV_FAR)) {
             return false;
         }
@@ -909,7 +910,10 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                 /* the palette's row's middle, of the texture's 8. the
                  * PICA200's t runs up from the texture's last row in memory,
                  * where palette_texture writes palette 7 */
-                C3D_FVUnifSet(GPU_VERTEX_SHADER, b.lit_light, l[0], l[1], l[2],
+                /* the normals come times LIT_NORMAL_SCALE, so the light
+                 * goes divided by it */
+                C3D_FVUnifSet(GPU_VERTEX_SHADER, b.lit_light, l[0] / pc::LIT_NORMAL_SCALE,
+                              l[1] / pc::LIT_NORMAL_SCALE, l[2] / pc::LIT_NORMAL_SCALE,
                               (7.5F - l[3]) * 0.125F);
                 placed_world = 2 + (int)s.reserved;
                 uniforms_changed = true;
@@ -1350,7 +1354,7 @@ sa_result sa::backend_create(sa_engine &engine)
         AttrInfo_Init(&b->lit_attributes);
         AttrInfo_AddLoader(&b->lit_attributes, 0, GPU_FLOAT, 3);
         AttrInfo_AddLoader(&b->lit_attributes, 1, GPU_FLOAT, 2);
-        AttrInfo_AddLoader(&b->lit_attributes, 2, GPU_FLOAT, 3);
+        AttrInfo_AddLoader(&b->lit_attributes, 2, GPU_SHORT, 3);
         BufInfo_Init(&b->lit_buffers);
         BufInfo_Add(&b->lit_buffers, b->lit, sizeof(pc::LitCorner), 3, 0x210);
         b->resident.context = b->lit;

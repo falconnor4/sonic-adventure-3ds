@@ -176,13 +176,14 @@ face and the palms from the draw list's end; the resident path now keeps
 32,768 frame corners. Check `resident 1` without `corners` the same way as
 the default run.
 
-`resident 1` is experimental and stays off by default. Its corners keep a
-draw's own coordinates, which the PICA200's 24-bit floats carry through the
-draw's matrix. Many land meshes hold world coordinates thousands of units
-out, so two coplanar layers lose their exact depth tie: at this test's
-vsync 660 the hotel and the road's edge lose the textured layer drawn over
-their lit base, and show untextured. The default path subtracts the camera
-on the CPU first and draws them as the Dreamcast does. The new
+`resident 1` is experimental and stays off by default. Its corners share
+the Old 3DS's linear memory with the textures: with 98,304 corners of 32
+bytes, the textures Emerald Coast loads as its hotel comes into view found
+no room (`engine: no room for a ... texture` in the log), and the hotel and
+the road's edge drew untextured. The resident area now holds 65,536 corners
+of 28 bytes, its normals in 16 bits, which leaves those textures room; at
+vsync 660 the picture matches the default path's within 0.004% of bytes.
+A run with resident lighting should still show no `no room` lines. The new
 `geometry overflow` log counts these separately from GPU command-buffer
 drops. A zero command-buffer drop count alone does not establish parity.
 

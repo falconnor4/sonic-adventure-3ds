@@ -838,7 +838,16 @@ bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
 
             memcpy(out.at, v.at, sizeof out.at);
             memcpy(out.uv, v.uv, sizeof out.uv);
-            memcpy(out.normal, n, sizeof out.normal);
+            /* a normal past +/-2 or no number, which 16 bits can't hold
+             * as the shader reads them, leaves the draw to placed() */
+            for (int k = 0; k < 3; k++) {
+                if (!(fabsf(n[k]) < 1.999F)) {
+                    resident_refused_++;
+                    return false;
+                }
+                out.normal[k] = static_cast<int16_t>(lrintf(n[k] * LIT_NORMAL_SCALE));
+            }
+            out.normal[3] = 0;
         }
         if (!resident_host_->upload(resident_host_->context, slot, bake_lit_.data(), count)) {
             resident_refused_++;
