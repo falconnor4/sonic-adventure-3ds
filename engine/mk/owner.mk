@@ -15,7 +15,7 @@ OWNER_SLOTS_DEPS := engine/tests/owner_slots.c engine/dc/owner.c engine/dc/owner
 	sdk/include/kamui.h sdk/include/kmistat.h engine/mk/owner.mk $(ENGINE_CC)
 build/engine/tests/owner-slots/slots: $(OWNER_SLOTS_DEPS)
 	$(Q)mkdir -p $(@D)
-	$(Q)$(CC) -O1 -std=gnu17 -Wall -Wextra -Werror -Iengine/dc -idirafter sdk/include -c -o $(@D)/harness.o $<
+	$(Q)$(CC) -O1 -std=gnu17 -Wall -Wextra -Werror -Iengine/dc $(SDK_HEADERS) -c -o $(@D)/harness.o $<
 	$(Q)$(CC) -O1 -w -fno-strict-aliasing -std=gnu17 -Dlong=int -DOWNER_SLOTS -Iengine/tests/host -Isdk/include \
 		-c -o $(@D)/owner.o engine/dc/owner.c
 	$(Q)$(CC) -o $@ $(@D)/harness.o $(@D)/owner.o
@@ -55,7 +55,7 @@ OWNER_DIFF_DEPS := engine/tests/owner_diff.c engine/tests/host/machine.h $(OWNER
 # the harness itself reads the host's headers ahead of the tree's
 build/engine/tests/owner-diff/harness.o: $(OWNER_DIFF_DEPS)
 	$(Q)mkdir -p $(@D)
-	$(Q)$(CC) -O1 -fno-pie -std=gnu17 -Wall -Wextra -idirafter sdk/include -c -o $@ $<
+	$(Q)$(CC) -O1 -fno-pie -std=gnu17 -Wall -Wextra $(SDK_HEADERS) -c -o $@ $<
 build/engine/tests/owner-diff/kamui: build/engine/tests/owner-diff/harness.o $(OWNER_DIFF_DEPS)
 	$(Q)$(CC) $(OWNER_DIFF_CFLAGS) -no-pie -Wl,--unresolved-symbols=ignore-all -o $@ $< $(OWNER_DIFF_FRAME)
 build/engine/tests/owner-diff/owner: build/engine/tests/owner-diff/harness.o engine/dc/owner.c $(OWNER_DIFF_DEPS)

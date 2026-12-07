@@ -224,6 +224,8 @@ sa_result sa_audio_stream(sa_engine *engine, uint32_t stream, const void *data,
     heard.streams++;
     return SA_OK;
 }
+/* the disc's own voices and text: the tests read no US release's */
+int native_voices_english, native_text_english;
 /* any name opens the bytes a test gave, or no file where it gave none */
 static const uint8_t *disc_bytes;
 static size_t disc_size;

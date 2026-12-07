@@ -159,7 +159,8 @@ build/engine/abi/capture.ok: $(ENGINE_CC)
 build/engine/abi/capture-sh4.ok: $(ENGINE_SH4_CC)
 build/engine/abi/capture.ok:
 	$(Q)mkdir -p $(@D)
-	$(Q)$(CC) $(ENGINE_CFLAGS) -I$(ENGINE_INCLUDE) -Iengine/sa1 -x c -fsyntax-only $<
+	@# a syntax check links nothing, where Nix's compilers add the linker's flags
+	$(Q)$(CC) $(ENGINE_CFLAGS) -Wno-unused-command-line-argument -I$(ENGINE_INCLUDE) -Iengine/sa1 -x c -fsyntax-only $<
 	$(Q)touch $@
 build/engine/abi/capture-sh4.ok:
 	$(Q)mkdir -p $(@D)

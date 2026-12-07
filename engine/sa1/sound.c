@@ -437,6 +437,17 @@ static size_t bytes_room;
 static char afs_name[256];
 static uint32_t afs_offset[AFS_FILES], afs_size[AFS_FILES];
 static int afs_count;
+/* the US release's English voices, where the disc's extra directory holds
+ * them (native.h): their archive's table, and each Japanese voice's place in
+ * it from VOICE_US.MAP, which engine/tools/usdisc.py writes. a voice the
+ * map gives no place keeps its Japanese */
+#define US_VOICES "event_adx_us.afs"
+#define US_MAP "voice_us.map"
+#define US_NONE 0xffff
+static uint32_t us_offset[AFS_FILES], us_size[AFS_FILES];
+static int us_count;
+static uint16_t us_place[AFS_FILES];
+static int us_places;
 
 static uint32_t big16(const uint8_t *at)
 {
@@ -702,15 +713,25 @@ void ADXT_StartMem(ADXT adxt, void *adxdat)
 void ADXT_StartAfs(ADXT adxt, Sint32 patid, Sint32 fid)
 {
     size_t size = 0;
+    const char *name = afs_name;
+    uint32_t offset, length;
 
     (void)patid;
     if (adxt && fid >= 0 && fid < afs_count) {
+        offset = afs_offset[fid];
+        length = afs_size[fid];
+        /* the English voice in its place, where the map gives one */
+        if (native_voices_english && fid < us_places && us_place[fid] != US_NONE &&
+            us_place[fid] < us_count) {
+            name = US_VOICES;
+            offset = us_offset[us_place[fid]];
+            length = us_size[us_place[fid]];
+        }
 #ifdef SA_3DS
-        start_file((struct talk *)adxt, afs_name, afs_offset[fid], afs_size[fid],
-                   0);
+        start_file((struct talk *)adxt, name, offset, length, 0);
         return;
 #else
-        size = read_bytes(afs_name, afs_offset[fid], afs_size[fid]);
+        size = read_bytes(name, offset, length);
 #endif
     }
     if (adxt) {
@@ -776,6 +797,59 @@ void ADXT_SetSvrFreq(ADXT adxt, Sint32 freq)
 
 /* an AFS archive: its mark, its count of files, and each one's offset and
  * size, little-endian */
+/* the US voices' table and map, where the extra directory holds both, and
+ * both name as many voices as they should: the map's count the Japanese
+ * archive's, and its places the US archive's */
+/* TRUE once the log has said whether the English voices play */
+static int us_told;
+
+static void us_voices_load(void)
+{
+    uint8_t head[12];
+    FILE *file;
+
+    us_count = us_places = 0;
+    if (!(file = native_disc_file(US_MAP))) {
+        return;
+    }
+    if (fread(head, 1, 12, file) == 12 && !memcmp(head, "SAVMAP1", 8)) {
+        int count = (int)little32(head + 8);
+
+        count = count < AFS_FILES ? count : AFS_FILES;
+        for (int i = 0; i < count && fread(head, 1, 2, file) == 2; i++) {
+            us_place[i] = (uint16_t)(head[0] | head[1] << 8);
+            us_places = i + 1;
+        }
+        if (count != afs_count) {
+            us_places = 0;
+        }
+    }
+    fclose(file);
+    if (!us_places || !(file = native_disc_file(US_VOICES))) {
+        us_places = 0;
+        return;
+    }
+    if (fread(head, 1, 8, file) == 8 && !memcmp(head, "AFS", 3)) {
+        int count = (int)little32(head + 4);
+
+        count = count < AFS_FILES ? count : AFS_FILES;
+        for (int i = 0; i < count && fread(head, 1, 8, file) == 8; i++) {
+            us_offset[i] = little32(head);
+            us_size[i] = little32(head + 4);
+            us_count = i + 1;
+        }
+    }
+    fclose(file);
+    if (!us_count) {
+        us_places = 0;
+    }
+    if (us_places && !us_told) {
+        us_told = 1;
+        fprintf(stderr, "sa1: the US release's English voices, %d of them, %s\n", us_count,
+                native_voices_english ? "on" : "off");
+    }
+}
+
 Sint32 ADXF_LoadPartition(Sint32 ptid, char *fname, void *ptinfo, Sint32 nmax)
 {
     uint8_t head[8];
@@ -799,5 +873,6 @@ Sint32 ADXF_LoadPartition(Sint32 ptid, char *fname, void *ptinfo, Sint32 nmax)
         }
     }
     fclose(file);
+    us_voices_load();
     return 0;
 }

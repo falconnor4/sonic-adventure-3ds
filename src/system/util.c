@@ -417,6 +417,15 @@ void bitmap_print(struct bitmap *bitmap, const char *text)
 {
     int code;
 
+#ifdef NATIVE_PRELUDE_H
+    {
+        /* the port's English line in place of the Japanese, where the US
+         * release shows one there (engine/native/text.c) */
+        extern const char *native_text(const char *text);
+
+        text = native_text(text);
+    }
+#endif
     if (*text == '\t') {
         bitmap_print_centered(bitmap, text + 1);
     } else if (*text == '\a') {

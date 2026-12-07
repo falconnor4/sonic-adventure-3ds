@@ -311,10 +311,14 @@ $(NATIVE)/obj/engine/sa1/movie.o: $(PL_MPEG_FETCHED)
 # The adapter takes the game's rounding as the game's own C does, where it
 # decides state a later draw reads. On Windows it takes none of Microsoft's
 # old names, as mingw's string.h declares strupr, and ninja.h Ninja's own
+# The host's C library comes ahead of the SDK's headers. Nix's clang adds its
+# glibc with -idirafter too, after ours, so the SDK's stdio.h would win.
+NATIVE_LIBC := $(patsubst %/stdio.h,%,$(firstword $(filter %/stdio.h,$(shell \
+	$(NATIVE_CC) $(NATIVE_ARCH) $(NATIVE_SYSTEM) -xc -M -include stdio.h /dev/null 2>/dev/null))))
 NATIVE_SA1_CFLAGS := $(NATIVE_ARCH) $(NATIVE_SYSTEM) $(if $(NATIVE_WINDOWS),-DNO_OLDNAMES) \
 	-DNATIVE_DOMAIN=$(NATIVE_DOMAIN)ULL -std=gnu17 -O2 -g -fms-extensions \
 	-fno-strict-aliasing -ffp-contract=off -frounding-math \
-	-DNONMATCHING -include engine/native/prelude.h -idirafter sdk/include -Isdk -Isrc -Iengine/native -Iengine/sa1 \
+	-DNONMATCHING -include engine/native/prelude.h $(addprefix -idirafter ,$(NATIVE_LIBC)) -idirafter sdk/include -Isdk -Isrc -Iengine/native -Iengine/sa1 \
 	-I$(ENGINE_INCLUDE) $(PLAY_MATH_INCLUDE) \
 	-I$(dir $(PL_MPEG))
 # It reads Ninja's models and motions as the game lays them out, in the SH-4's
@@ -465,7 +469,9 @@ $(NATIVE)/stubs.c: $(NATIVE_LINK_OBJ) engine/tools/stubs.py engine/native/stubs.
 		$(foreach i,advertise b_robo b_e101_r loader,config/$i/splits.txt) $(NATIVE_LINKED) $(NATIVE_EXPLORED)
 	@$(call status,stubs,$@)
 	$(Q)NM=$(NATIVE_NM) python3 engine/tools/stubs.py $@ $(NATIVE_LINK_OBJ) --aliases $(NATIVE)/aliases.txt \
-		--base $(NATIVE_DOMAIN) $(if $(NATIVE_WINDOWS),--libraries $(NATIVE_LIBRARIES)) $(NATIVE_EXPLORING)
+		--base $(NATIVE_DOMAIN) --libraries $(if $(NATIVE_WINDOWS),$(NATIVE_LIBRARIES),$(NATIVE_HOST_LIBRARIES)) $(NATIVE_EXPLORING)
+# Linux's C library, where the compiler finds it, which on Nix is no /lib
+NATIVE_HOST_LIBRARIES = $(foreach i,libc.so.6 libm.so.6,$(shell $(NATIVE_CC) -print-file-name=$i))
 # Windows' C library: the UCRT's, mingw's, its POSIX clocks' and compiler-rt's
 NATIVE_LIBRARIES = $(addprefix $(LLVM_MINGW)/x86_64-w64-mingw32/lib/,libucrt.a libmingwex.a libmingw32.a \
 	libwinpthread.a libkernel32.a) $(wildcard $(LLVM_MINGW)/lib/clang/*/lib/windows/libclang_rt.builtins-x86_64.a)
@@ -630,6 +636,27 @@ native: $(NATIVE)/census.txt $(NATIVE)/run.txt $(NATIVE)/stripped.txt $(NATIVE)/
 	$(Q)$(NATIVE_REACHED) || { echo "$(NATIVE)/run.txt: the run reached its frames past a read of the disc that the" \
 		"host failed, which the log's first such line names:" \
 		"$$(grep -m 1 "$(NATIVE_UNREAD)" $(NATIVE)/run.txt)"; exit 1; }
+
+# The US release's English voices and text, where orig-us/ holds the US
+# disc's .cue and its tracks: usdisc.py writes its voices' archive, the map
+# from the Japanese disc's voices to it, and the English message files under
+# build/us/, which the game reads beside the disc. A .cue's name may hold spaces, so make asks only whether one is
+# there, and the recipe finds it. Without one the game plays the Japanese
+# voices alone
+US_DIR    := build/us
+US_VOICES := $(US_DIR)/SONICADV/VOICE_US.MAP
+US_FOUND  := $(shell find orig-us/ -maxdepth 1 -iname '*.cue' 2> /dev/null | head -n 1)
+$(NATIVE)/obj/engine/native/runner.o: NATIVE_HOST_CFLAGS += -DNATIVE_BUILD_US='"$(abspath $(US_DIR))"'
+$(US_VOICES): engine/tools/usdisc.py $(NATIVE_DISC)/SONICADV/EVENT_ADX.AFS
+	@$(call status,usdisc,$@)
+	$(Q)cue=$$(find orig-us/ -maxdepth 1 -iname '*.cue' | head -n 1) && [ -n "$$cue" ] || \
+		{ echo "$@: orig-us/ holds no .cue of the US release"; exit 1; }; \
+		python3 -I engine/tools/usdisc.py "$$cue" $(NATIVE_DISC) $(US_DIR)
+ifneq ($(US_FOUND),)
+pc: $(US_VOICES)
+endif
+# It writes the US release's English voices and text from orig-us/'s .cue, in build/us/
+us: $(US_VOICES)
 
 # The PC game, play, from the disc: the Makefile's rules write
 # build/gen/ from orig/, the bodies where their sources' tables of offsets
