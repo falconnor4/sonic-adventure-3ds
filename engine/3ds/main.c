@@ -540,6 +540,14 @@ static void read_settings(void)
             extern int sa3ds_fps;
 
             sa3ds_fps = n == 60 ? 60 : 30;
+        } else if (sscanf(line, "meshonce %d", &n) == 1) {
+            extern int sa3ds_mesh_once_keep;
+
+            sa3ds_mesh_once_keep = n;
+        } else if (sscanf(line, "movies %d", &n) == 1) {
+            extern int sa3ds_skip_movies;
+
+            sa3ds_skip_movies = n == 0;
         } else if (sscanf(line, "corners %d", &n) == 1) {
             extern int sa3ds_corner_limit;
 

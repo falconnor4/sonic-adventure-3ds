@@ -212,11 +212,20 @@ struct table {
      * each part holds at most one name of a table. SCENE_PARTS keeps the held
      * names under a quarter of the slots */
     uint16_t holds[TABLE_SLOTS];
+#ifdef SA_3DS
+    /* 1 where a picture after its first named it again: table_age_once
+     * forgets sooner the names only one picture took */
+    uint8_t again[TABLE_SLOTS];
+#endif
     uint64_t named;
     uint32_t next, taken, kind, live, most;
 };
 
 static uint32_t picture_number;
+#ifdef SA_3DS
+/* the names table_age_once forgot, and its calls */
+static uint32_t once_forgotten, once_ages;
+#endif
 
 static uint32_t table_home(uint64_t key)
 {
@@ -243,6 +252,9 @@ static void table_tidy(struct table *table)
     static uint64_t keys[TABLE_SLOTS];
     static uint32_t ids[TABLE_SLOTS], used[TABLE_SLOTS];
     static uint16_t holds[TABLE_SLOTS];
+#ifdef SA_3DS
+    static uint8_t again[TABLE_SLOTS];
+#endif
     int full = table->live >= TABLE_SLOTS / 4;
     uint32_t live = 0;
 
@@ -257,6 +269,9 @@ static void table_tidy(struct table *table)
         keys[live] = table->keys[i];
         ids[live] = table->ids[i];
         holds[live] = table->holds[i];
+#ifdef SA_3DS
+        again[live] = table->again[i];
+#endif
         used[live++] = table->used[i];
     }
     memset(table->keys, 0, sizeof table->keys);
@@ -272,6 +287,9 @@ static void table_tidy(struct table *table)
         table->occupied[slot / 32] |= 1U << (slot % 32);
         table->ids[slot] = ids[i];
         table->holds[slot] = holds[i];
+#ifdef SA_3DS
+        table->again[slot] = again[i];
+#endif
         table->used[slot] = used[i];
     }
     table->taken = live;
@@ -302,6 +320,9 @@ static int table_name(struct table *table, uint64_t key, uint32_t *id)
 
     if (table->keys[slot] == key) {
         *id = table->ids[slot];
+#ifdef SA_3DS
+        table->again[slot] |= table->used[slot] != picture_number;
+#endif
         table->used[slot] = picture_number;
         return 0;
     }
@@ -313,6 +334,9 @@ static int table_name(struct table *table, uint64_t key, uint32_t *id)
     table->occupied[slot / 32] |= 1U << (slot % 32);
     table->ids[slot] = *id = table->next++;
     table->used[slot] = picture_number;
+#ifdef SA_3DS
+    table->again[slot] = 0;
+#endif
     table->taken++;
     if (++table->live > table->most) {
         table->most = table->live;
@@ -338,6 +362,35 @@ static void table_age(struct table *table, uint32_t keep)
         }
     }
 }
+
+#ifdef SA_3DS
+/* forget what only one picture named, keep pictures after it, but what a
+ * part of the act's scene reads. an event's shaped models (their points
+ * moved each picture) give a new mesh each picture: kept for table_age's
+ * MESH_KEEP, the Egg Carrier's event (the attract's first demo) held some
+ * 5 MB of them, which ran an Old 3DS's heap out. a name forgotten here that
+ * a later picture wants is named and given again, as any new one is, so the
+ * pictures are the same, though one that comes back (an animation that
+ * loops) costs its making again */
+static void table_age_once(struct table *table, uint32_t keep)
+{
+    once_ages++;
+    for (uint32_t word = 0; word < TABLE_SLOTS / 32; word++) {
+        uint32_t bits = table->occupied[word];
+
+        while (bits) {
+            uint32_t i = word * 32 + (uint32_t)__builtin_ctz(bits);
+
+            bits &= bits - 1;
+            if (table->holds[i] == 0 && !table->again[i] &&
+                picture_number - table->used[i] > keep) {
+                once_forgotten++;
+                table_forget(table, i);
+            }
+        }
+    }
+}
+#endif
 
 /* a part of the act's scene reads key's name from now, so no age or tidy
  * forgets it. it returns key, or 0 where the table holds no such name */
@@ -504,6 +557,13 @@ static uint64_t model_bytes(const NJS_MODEL *model,
  * materials before their list, so a list named lately keeps them */
 #define MESH_KEEP 30
 #define AGE_EVERY 16
+#ifdef SA_3DS
+/* a mesh only one picture named goes after sa3ds_mesh_once_keep pictures,
+ * looked for every MESH_ONCE_EVERY (table_age_once). settings.txt's
+ * "meshonce N" sets it, and 0 keeps such a mesh as long as any */
+int sa3ds_mesh_once_keep = 12;
+#define MESH_ONCE_EVERY 4
+#endif
 static struct table meshes = {.kind = SA_KIND_MESH};
 static struct table lists = {.kind = SA_KIND_MATERIAL};
 static struct table materials = {.kind = SA_CAP_MATERIAL};
@@ -3215,6 +3275,11 @@ void sa1_picture_end(void)
             table_age(&materials, MESH_KEEP);
             table_age(&shades, MESH_KEEP);
         }
+#ifdef SA_3DS
+        else if (sa3ds_mesh_once_keep > 0 && picture_number % MESH_ONCE_EVERY == 0) {
+            table_age_once(&meshes, (uint32_t)sa3ds_mesh_once_keep);
+        }
+#endif
     }
     if (capture && records_used) {
         fwrite(records, 1, records_used, capture);
@@ -3251,6 +3316,12 @@ void sa1_names_report(void)
     fprintf(stderr, "sa1: the adapter's palettes: %d versions given\n",
             palettes_id + 1);
     if (mesh_snapshot) {
+#ifdef SA_3DS
+        fprintf(stderr,
+                "sa1: meshes one picture named: %u forgotten soon, in %u "
+                "looks\n",
+                once_forgotten, once_ages);
+#endif
         fprintf(stderr, "sa1: mesh snapshots matched %u of %u borrowed\n",
                 snapshot_matches, snapshot_checks);
     }

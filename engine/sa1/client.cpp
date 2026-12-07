@@ -943,9 +943,39 @@ static void open_gpu_pack(Client &client)
 } // namespace pc
 #endif
 
+#ifdef SA_3DS
+static pc::Client *watched_client;
+
+/* heapwatch's (engine/3ds/heapwatch.c) at each new high of the heap: what
+ * the meshes hold */
+extern "C" void sa3ds_heap_high(void)
+{
+    if (!watched_client) {
+        return;
+    }
+    size_t named = 0, record = 0, made = 0, lent_bytes = 0, lent_count = 0;
+
+    for (const auto &entry : watched_client->names.meshes) {
+        named++;
+        record += entry.second.bytes.capacity();
+        made += entry.second.handle != SA_NULL;
+    }
+    for (const auto &entry : watched_client->lent) {
+        lent_count++;
+        lent_bytes += entry.second.capacity();
+    }
+    fprintf(stderr, "sa3ds: heapwatch meshes %zu named, %zu record bytes, %zu made; %zu lent "
+            "of %zu bytes, %zu stale\n", named, record, made, lent_count, lent_bytes,
+            watched_client->stale.size());
+}
+#endif
+
 sa_pc_client *sa_pc_client_create(sa_engine *engine, const char *const *roots)
 {
     auto *made = new pc::Client;
+#ifdef SA_3DS
+    watched_client = made;
+#endif
 
     made->engine = engine;
     for (; roots != nullptr && *roots != nullptr; roots++) {

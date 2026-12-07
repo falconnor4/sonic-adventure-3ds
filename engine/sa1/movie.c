@@ -612,9 +612,22 @@ static void movie_run(int list, int current)
  * where a run has a target stage and native_hook_opening answers nonzero, the
  * opening returns 0. main.c then begins the target's act, as after a story's
  * movie */
+#ifdef SA_3DS
+/* settings.txt's "movies 0", a test's: each list ends as though it played
+ * through, so a benchmark reaches the title and its attract demos without
+ * decoding a movie */
+int sa3ds_skip_movies;
+#endif
+
 int movie_entry(int list)
 {
     KMVERTEXCONTEXT context = *_nj_current_ctx_;
+
+#ifdef SA_3DS
+    if (sa3ds_skip_movies) {
+        return list == LIST_OPENING;
+    }
+#endif
 
     if (list == LIST_OPENING && native_target_stage >= 0 &&
         native_hook_opening()) {
