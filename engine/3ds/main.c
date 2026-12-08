@@ -593,6 +593,11 @@ static void read_settings(void)
             /* "text japanese" shows the disc's own, where the US release's
              * English text lies beside it */
             native_text_english = strcmp(keys, "japanese") != 0;
+        } else if (sscanf(line, "keyclock %95s", keys) == 1) {
+            /* "keyclock frames" plays a script of keys by the game's frames,
+             * each its interval's vsyncs, in place of the vsyncs as they
+             * pass: a late frame then moves no later line (native.h) */
+            native_keys_by_frame = strcmp(keys, "frames") == 0;
         } else if (sscanf(line, "keys %95s", keys) == 1) {
             /* a script of keys, as the PC's --keys plays one: the pad's
              * record from it in place of the console's buttons */

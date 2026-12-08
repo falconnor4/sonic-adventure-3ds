@@ -52,6 +52,21 @@ int main(void)
     assert(calls == 4 && pad.on == 2 && pad.press == 0 && pad.release == 0);
     native_vsyncs = 50; __wrap_pad_scan();
     assert(calls == 5 && pad.on == 0 && pad.release == 2);
-    puts("pad scripts: ordinary EOF, continued input and press/release match");
+    /* "keyclock frames": the frames' vsyncs move the script, and the vsyncs
+     * as they pass don't. the reader keeps its last line's vsync, 50, across
+     * scripts, so this one's lines come after it */
+    native_keys_more = NULL;
+    native_keys_by_frame = 1;
+    script("0 0 0 0\n60 4 0 0\n70 0 0 0\n");
+    native_vsyncs = 1000; native_frame_vsyncs = 58; __wrap_pad_scan();
+    assert(pad.on == 0);
+    native_frame_vsyncs = 60; __wrap_pad_scan();
+    assert(pad.on == 4 && pad.press == 4);
+    native_vsyncs = 2000; native_frame_vsyncs = 69; __wrap_pad_scan();
+    assert(pad.on == 4 && pad.press == 0);
+    native_frame_vsyncs = 70; __wrap_pad_scan();
+    assert(pad.on == 0 && pad.release == 4);
+    native_keys_by_frame = 0;
+    puts("pad scripts: ordinary EOF, continued input, press/release and the frame clock match");
     return 0;
 }

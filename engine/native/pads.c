@@ -11,7 +11,14 @@
 void __real_pad_scan(void);
 
 int native_scripted;
+int native_keys_by_frame;
+unsigned long native_frame_vsyncs;
 int (*native_keys_more)(char *line, uint32_t bytes);
+
+unsigned long native_keys_clock(void)
+{
+    return native_keys_by_frame ? native_frame_vsyncs : native_vsyncs;
+}
 static FILE *keys;
 static struct native_pad *pad_record;
 
@@ -41,7 +48,7 @@ static void next_keys(void)
     uint32_t last = pad_record->on;
     char line[128];
 
-    while (keys && native_vsyncs >= at) {
+    while (keys && native_keys_clock() >= at) {
         held = next;
         x = next_x;
         y = next_y;

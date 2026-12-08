@@ -49,7 +49,9 @@ def observation(root):
     history = steps(root)
     last = history[-1]["sequence"] if history else 0
     state["paused"] = state["sequence"] == last
-    state["screenshot"] = str(root / "shots" / f'{state["vsync"]:06d}.bmp')
+    # "shot" names the screenshot by the vsyncs as they passed; under
+    # "keyclock frames" the script's clock, "vsync", runs behind it
+    state["screenshot"] = str(root / "shots" / f'{state.get("shot", state["vsync"]):06d}.bmp')
     if not state["paused"]:
         state["pending_sequence"] = last
         state["pending_until"] = history[-1]["vsync"] + history[-1]["frames"]

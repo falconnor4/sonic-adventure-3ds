@@ -207,6 +207,15 @@ struct native_pad {
  * script of keys to play, and sets native_scripted */
 void native_pad_record(void *pad);
 void native_keys_open(const char *path);
+/* the clock a script of keys plays by. by default it is native_vsyncs, the
+ * vsyncs as they pass, so a frame that runs late moves every later line to an
+ * earlier frame of the game's. under native_keys_by_frame it is
+ * native_frame_vsyncs, which each frame_wait moves on by the frame's interval
+ * whether the frame ran late or not: a script then reaches the same frames of
+ * the game's however fast the machine draws them */
+extern int native_keys_by_frame;
+extern unsigned long native_frame_vsyncs;
+unsigned long native_keys_clock(void);
 /* Optional route-learning input at a script's EOF. It returns another script
  * line, or zero to finish. Null retains the ordinary script behavior. */
 extern int (*native_keys_more)(char *line, uint32_t bytes);

@@ -46,9 +46,11 @@ static int more(char *line, uint32_t bytes)
 
     sa1_route_observe(&state);
     if (out) {
-        fprintf(out, "{\"vsync\":%lu,\"sequence\":%lu,\"alive\":%d,"
+        /* vsync is the clock the script plays by, which commands chain on;
+         * shot is the screenshot's name, the vsyncs as they passed */
+        fprintf(out, "{\"vsync\":%lu,\"shot\":%lu,\"sequence\":%lu,\"alive\":%d,"
                      "\"game_mode\":%d,\"stage\":%d,\"act\":%d,\"character\":%d,\"mode\":%d,"
-                     "\"flags\":%lu,\"position\":", native_vsyncs, sequence,
+                     "\"flags\":%lu,\"position\":", native_keys_clock(), native_vsyncs, sequence,
                 state.alive, state.game_mode, state.stage, state.act, state.character, state.mode,
                 (unsigned long)state.flags);
         vector(out, state.position, 3);
@@ -72,10 +74,10 @@ static int more(char *line, uint32_t bytes)
         if (got == 5 && next == sequence + 1 && frames >= 1 && frames <= 600 &&
             held <= 0xffffU && x >= -128 && x <= 127 && y >= -128 && y <= 127) {
             sequence = next;
-            until = native_vsyncs + frames;
+            until = native_keys_clock() + frames;
             pending = 1;
             remove(ROOT "/route-command.txt");
-            snprintf(line, bytes, "%lu %x %d %d", native_vsyncs, held, x, y);
+            snprintf(line, bytes, "%lu %x %d %d", native_keys_clock(), held, x, y);
             sa3ds_route_paused = 0;
             native_fpu_game(game);
             return 1;

@@ -3233,6 +3233,14 @@ int sa1_frame_shown;
  * frame_wait returns, sa1_frame_shown is TRUE and the overlay draws nothing */
 void __wrap_frame_wait(void)
 {
+    extern int frame_interval;
+
+    /* the frame's vsyncs as the game set them, not as they passed: a script
+     * of keys that plays by them reaches the same frames however late each
+     * ran (native.h). a skip's interval of 0 adds none */
+    if (frame_interval > 0) {
+        native_frame_vsyncs += (unsigned long)frame_interval;
+    }
     if (draw_off == TRUE || (split_shown && present_shown(0) != SHOWN_BOTH)) {
         sa1_picture_drop();
     } else {
