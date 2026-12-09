@@ -151,6 +151,18 @@ No physical Old 3DS result or continuous level clear has been verified.
 | Act 2 later sections, goal and results | Not verified | Required coverage remains open |
 | Continuous start-to-clear run | Not verified | Required before claiming whole-level performance |
 
+Where the Old 3DS route's frame goes (vsyncs 1200 to 1800, `profile 1`,
+per 30 FPS frame of 49 ms against a 33 ms budget): the game's own logic about
+7 ms; the adapter's capture of its draws about 13.6 ms, the land's alone 6.5
+ms; the scene's records, which transform and light each mesh's points on the
+CPU, 16 ms; and the GPU's submission 12.2 ms, about 740 draws a picture with a
+texture bound for nearly each, the corners copied once more on the way. Each
+stage has had its own passes, so the next large step is the PICA200 taking the
+transform and the light for every draw, as `resident 1` does for opaque
+palette draws (worth 2 to 3% alone on this route). The task profiler ranks the
+game's callbacks: `world_land_step` 7.3 ms a frame, mostly capture, then
+`sonic_step` 6.9, `footprints_run` 2.3 and `camera_task_step` 1.3.
+
 The spindash sample verifies Sonic's actual charge and dash modes and the
 grounded flag. It records timings in RAM and writes them after the window;
 no screenshot is taken inside the measured section. The temporary observation
