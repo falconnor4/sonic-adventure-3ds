@@ -493,7 +493,36 @@ static inline int32_t fsrra_internal(uint32_t mantissa, int parity)
     return (int32_t)w->c0 - t1 + t2 - t3;
 }
 
+#ifdef SA_NUMERIC_NATIVE
+static float fsrra_exact(float a);
+
+/* the console's FSRRA, its integers spared where an operand repeats, as
+ * the game's unit vectors do picture after picture: a direct-mapped memo
+ * of the operand's bits and the result. only the game's thread takes play
+ * math */
 float sa_fsrra(float a)
+{
+    static struct {
+        uint32_t bits;
+        float out;
+    } memo[256];
+    uint32_t bits = bits_of(a);
+    uint32_t slot = (bits * 2654435761U) >> 24;
+
+    if (memo[slot].bits == bits && bits != 0) {
+        return memo[slot].out;
+    }
+    float out = fsrra_exact(a);
+
+    memo[slot].bits = bits;
+    memo[slot].out = out;
+    return out;
+}
+
+static float fsrra_exact(float a)
+#else
+float sa_fsrra(float a)
+#endif
 {
     uint32_t bits = bits_of(a);
     int32_t unbiased = EXPONENT(bits) - 127;
