@@ -752,7 +752,7 @@ bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
         /* the shader gives each point its palette's color: a constant or
          * white material's corners take others */
         if (materials[head.material].flags &
-            (SA_MAT_BLEND | SA_MAT_ENV | SA_MAT_CONSTANT | SA_MAT_WHITE)) {
+            (SA_MAT_BLEND | SA_MAT_CONSTANT | SA_MAT_WHITE)) {
             return false;
         }
         scan += meshset_bytes(head);
@@ -936,8 +936,8 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
     }
 #ifdef SA_3DS
     /* an opaque palette draw goes resident, its colors made by the shader
-     * from its light, whichever way it turns */
-    if (resident_host_ != nullptr && !baking_ && want_palette && !want_env &&
+     * from its light, whichever way it turns, and an env map's uv too */
+    if (resident_host_ != nullptr && !baking_ && want_palette &&
         mesh.serial != 0 &&
         resident_draw(d, mesh, materials, textures, shade, light)) {
         return;
@@ -1060,6 +1060,10 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         }
         if (mesh.bounded_uv && !(mat.flags & SA_MAT_ENV)) {
             state.flags |= BATCH_BOUNDED_UV;
+        }
+        /* a resident env meshset's batch, which the shader maps */
+        if (baking_ && (mat.flags & SA_MAT_ENV)) {
+            state.flags |= BATCH_ENV;
         }
 #endif
         state.texture = tex;

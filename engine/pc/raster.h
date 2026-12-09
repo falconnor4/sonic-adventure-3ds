@@ -56,6 +56,10 @@ constexpr uint32_t BATCH_BOUNDED_UV = 4096;
  * its draw's own space. first is the area's corner, and the state's reserved
  * word the draw's matrix, Scene::resident_world's index */
 constexpr uint32_t BATCH_RESIDENT = 8192;
+/* the 3DS's: a resident batch of an env-mapped meshset, whose uv the shader
+ * makes from each point's normal turned into view space, as Scene::placed
+ * makes env_ */
+constexpr uint32_t BATCH_ENV = 16384;
 
 /* how a batch samples its texture. the low two bits hold an SA_FILTER_
  * value. SAMPLE_ADJUST holds the mipmap's D adjust as a material's mip_bias

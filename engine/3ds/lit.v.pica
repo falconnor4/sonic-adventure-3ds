@@ -6,12 +6,18 @@
 ; floor(dot * 127.5 + 127.5), held to 0 to 255. the entry and light.w, the
 ; palette's row in the palette texture, go out as the second texture
 ; coordinate, which the combiner takes the point's color from. eye moves
-; the corner across the picture as draw.v.pica's does
+; the corner across the picture as draw.v.pica's does. an env-mapped
+; meshset's uv is its normal turned into view space, halved and moved to the
+; middle, as pc::Scene makes env_: envrow holds the view's first two rows
+; times the draw's turn, over LIT_NORMAL_SCALE. sel takes the mesh's uv
+; (1, 0) or the env map's (0, 1)
 
 ; Uniforms
 .fvec eye
 .fvec place[4]
 .fvec light
+.fvec envrow[2]
+.fvec sel
 
 ; 127.5, 0, 255 and 1/256, then 1 and 0.5
 .constf scale(127.5, 0.0, 255.0, 0.00390625)
@@ -40,7 +46,15 @@
 	mul r2.x, r2.x, r1.x
 	add r0.y, r0.y, -r2.x
 	mov outpos, r0
-	mov outtex, intex
+	dp3 r5.x, envrow[0], innrm
+	dp3 r5.y, envrow[1], innrm
+	mul r5.xy, one.yy, r5.xy
+	add r5.xy, one.yy, r5.xy
+	mov r5.zw, scale.yy
+	mul r6, sel.xxxx, intex
+	mul r7, sel.yyyy, r5
+	add r6, r6, r7
+	mov outtex, r6
 	; the entry: the dot scaled to 0 to 255 and floored
 	dp3 r3.x, light, innrm
 	mul r3.x, scale.x, r3.x

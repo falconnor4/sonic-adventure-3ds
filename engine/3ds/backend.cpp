@@ -201,7 +201,7 @@ struct Backend {
     shaderProgram_s lit_program;
     C3D_AttrInfo lit_attributes;
     C3D_BufInfo lit_buffers;
-    int lit_eye = 0, lit_place = 0, lit_light = 0;
+    int lit_eye = 0, lit_place = 0, lit_light = 0, lit_env = 0, lit_sel = 0;
     C3D_Tex palette_tex;
     bool palette_made = false;
     uint32_t palette_words[SA_PALETTES * SA_PALETTE_ENTRIES * 2] = {};
@@ -627,15 +627,47 @@ void send_resident_uniforms(const Backend &b, const float *w, const float *l)
     light->y = l[1] / pc::LIT_NORMAL_SCALE;
     light->z = l[2] / pc::LIT_NORMAL_SCALE;
     light->w = (7.5F - l[3]) * 0.125F;
-    if (b.lit_light == b.lit_place + 4) {
+    /* the env map's rows: the view's first two rows times the draw's turn,
+     * which Scene::placed applies to a normal in two steps */
+    C3D_FVec *env = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_env];
+    const float *v = b.scene.world_to_view();
+    float e[2][3];
+
+    for (int r = 0; r < 2; r++) {
+        for (int k = 0; k < 3; k++) {
+            e[r][k] = (v[r * 4] * w[k] + v[r * 4 + 1] * w[4 + k] + v[r * 4 + 2] * w[8 + k]) /
+                      pc::LIT_NORMAL_SCALE;
+        }
+        env[r].x = e[r][0];
+        env[r].y = e[r][1];
+        env[r].z = e[r][2];
+        env[r].w = 0.0F;
+    }
+    if (b.lit_light == b.lit_place + 4 && b.lit_env == b.lit_place + 5) {
         GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_place);
-        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(rows), 20);
+        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(rows), 28);
     } else {
         GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_place);
         GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(rows), 16);
         GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_light);
         GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(light), 4);
+        GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_env);
+        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(env), 8);
     }
+}
+
+/* which uv a resident batch's corners take, the mesh's or the env map's, as
+ * the lit shader's sel picks it, written as send_resident_uniforms writes */
+void send_resident_sel(const Backend &b, bool env)
+{
+    C3D_FVec *sel = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_sel];
+
+    sel->x = env ? 0.0F : 1.0F;
+    sel->y = env ? 1.0F : 0.0F;
+    sel->z = 0.0F;
+    sel->w = 0.0F;
+    GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_sel);
+    GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(sel), 4);
 }
 
 /* the palettes' base colors as the palette texture's texels: entry e of
@@ -899,6 +931,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
     };
     int culled = 0;
     bool lit_bound = false; /* the lit shader's program and buffers are bound */
+    int env_sent = -1; /* the sel last sent: 0 the mesh's uv, 1 the env map's */
 
     for (const Placed &p : placed) {
         const pc::Batch &batch = *p.batch;
@@ -915,6 +948,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                 C3D_TexBind(1, &b.palette_tex);
             }
             lit_bound = lit;
+            env_sent = -1;
             placed_world = -1;
             shown = NAN;
             combined = UINT32_MAX;
@@ -1020,6 +1054,10 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             send_resident_uniforms(b, b.scene.resident_world(s.reserved),
                                    b.scene.resident_light(s.reserved));
             resident_due = false;
+        }
+        if (lit && env_sent != ((s.flags & pc::BATCH_ENV) != 0)) {
+            env_sent = (s.flags & pc::BATCH_ENV) != 0;
+            send_resident_sel(b, env_sent != 0);
         }
         draw_triangles(packet, packet_ready, p.first, p.count, uniforms_changed);
         sa3ds_bound_texture = nullptr;
@@ -1373,6 +1411,8 @@ sa_result sa::backend_create(sa_engine &engine)
         b->lit_eye = shaderInstanceGetUniformLocation(b->lit_program.vertexShader, "eye");
         b->lit_place = shaderInstanceGetUniformLocation(b->lit_program.vertexShader, "place");
         b->lit_light = shaderInstanceGetUniformLocation(b->lit_program.vertexShader, "light");
+        b->lit_env = shaderInstanceGetUniformLocation(b->lit_program.vertexShader, "envrow");
+        b->lit_sel = shaderInstanceGetUniformLocation(b->lit_program.vertexShader, "sel");
         AttrInfo_Init(&b->lit_attributes);
         AttrInfo_AddLoader(&b->lit_attributes, 0, GPU_FLOAT, 3);
         AttrInfo_AddLoader(&b->lit_attributes, 1, GPU_FLOAT, 2);

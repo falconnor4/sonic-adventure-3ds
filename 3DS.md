@@ -192,7 +192,13 @@ face and the palms from the draw list's end; the resident path now keeps
 32,768 frame corners. Check `resident 1` without `corners` the same way as
 the default run.
 
-`resident 1` is experimental and stays off by default. Its corners share
+`resident 1` is experimental and stays off by default. It now takes env-mapped
+opaque palette draws too (the rings among them), their uv made by the lit
+shader from each normal, and a draw's rows, light and env rows go to the GPU
+in one command write. On the Old 3DS route's vsyncs 600 to 1200 it runs
+19.62 ms a vsync against 21.34 without it; a picture at vsync 600 matches the
+plain path's to 66 dB. Later windows aren't comparable, as the run's path
+parts from the plain run's (above). Its corners share
 the Old 3DS's linear memory with the textures: with 98,304 corners of 32
 bytes, the textures Emerald Coast loads as its hotel comes into view found
 no room (`engine: no room for a ... texture` in the log), and the hotel and
