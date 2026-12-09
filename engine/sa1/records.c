@@ -1441,12 +1441,26 @@ static sa_view view_now(void)
  * draw on the screen needs no view of its own, and then takes SA_VIEWS. a
  * view counts each draw it places, so a caller asks once nothing else can
  * lose its draw */
+/* memcmp's equality for two views, a word at a time: each draw asks it */
+static inline int view_same(const sa_view *a, const sa_view *b)
+{
+    const any_word *x = (const any_word *)a;
+    const any_word *y = (const any_word *)b;
+    uint32_t differ = 0;
+
+    _Static_assert(sizeof *a % 4 == 0, "a view isn't whole words");
+    for (size_t i = 0; i < sizeof *a / 4; i++) {
+        differ |= x[i] ^ y[i];
+    }
+    return differ == 0;
+}
+
 static uint8_t view_id(int placed)
 {
     sa_view now = view_now();
     uint32_t id = view_count;
 
-    while (id > 0 && memcmp(&views[id - 1], &now, sizeof now) != 0) {
+    while (id > 0 && !view_same(&views[id - 1], &now)) {
         id--;
     }
     if (id == 0) {

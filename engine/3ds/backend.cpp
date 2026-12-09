@@ -678,6 +678,30 @@ void send_resident_sel(const Backend &b, bool env)
  * palette p at texel (e, p) of 256 by 8, in the PICA200's tiles of 8 by 8,
  * each a Morton order, as RGBA8 words. a color is pc::rgba's, ARGB taken to
  * the texel's R, G, B, A */
+/* memcmp's equality for word arrays, a block of 64 words at a time: newlib's
+ * memcmp took 2% of an Old 3DS route on 24 KB of palettes a picture */
+bool words_equal(const uint32_t *a, const uint32_t *b, size_t words)
+{
+    size_t i = 0;
+
+    for (; i + 64 <= words; i += 64) {
+        uint32_t differ = 0;
+
+        for (size_t k = 0; k < 64; k++) {
+            differ |= a[i + k] ^ b[i + k];
+        }
+        if (differ != 0) {
+            return false;
+        }
+    }
+    for (; i < words; i++) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void palette_texture(Backend &b, const uint32_t *words)
 {
     if (!b.palette_made) {
@@ -687,7 +711,7 @@ void palette_texture(Backend &b, const uint32_t *words)
         C3D_TexSetFilter(&b.palette_tex, GPU_NEAREST, GPU_NEAREST);
         C3D_TexSetWrap(&b.palette_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
         b.palette_made = true;
-    } else if (memcmp(b.palette_words, words, sizeof b.palette_words) == 0) {
+    } else if (words_equal(b.palette_words, words, sizeof b.palette_words / 4)) {
         return;
     }
     memcpy(b.palette_words, words, sizeof b.palette_words);
@@ -2239,7 +2263,7 @@ sa_result sa_present_palettes(sa_engine *engine, const sa_palettes *palettes)
     static uint64_t last_key;
     static bool kept;
 
-    if (kept && memcmp(last, palettes->words, sizeof last) == 0) {
+    if (kept && words_equal(last, palettes->words, sizeof last / 4)) {
         b.scene.palettes(static_cast<const uint32_t *>(copy), last_key);
         return SA_OK;
     }
