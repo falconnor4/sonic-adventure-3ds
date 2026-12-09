@@ -2232,10 +2232,24 @@ sa_result sa_present_palettes(sa_engine *engine, const sa_palettes *palettes)
         return SA_ERR_FULL;
     }
     memcpy(copy, palettes->words, sizeof palettes->words);
+    /* each picture opens with its palettes, the last picture's as a rule:
+     * the same words keep their key and their texture, with no hash or
+     * compare of the texture's rows again */
+    static uint32_t last[sizeof palettes->words / 4];
+    static uint64_t last_key;
+    static bool kept;
+
+    if (kept && memcmp(last, palettes->words, sizeof last) == 0) {
+        b.scene.palettes(static_cast<const uint32_t *>(copy), last_key);
+        return SA_OK;
+    }
     b.scene.palettes(static_cast<const uint32_t *>(copy));
     if (resident_corners != 0) {
         palette_texture(b, palettes->words);
     }
+    memcpy(last, palettes->words, sizeof last);
+    last_key = b.scene.palettes_key();
+    kept = resident_corners == 0 || b.palette_made;
     return SA_OK;
 }
 

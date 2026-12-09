@@ -123,6 +123,14 @@ public:
     bool carries(uint32_t home, uint32_t index) const;
     void fog(const sa_fog &fog) { fog_ = fog; }
     void palettes(const uint32_t *words);
+    /* words whose key a host knows, as palettes_key gave it for the same
+     * words before, so no hash goes over them again */
+    void palettes(const uint32_t *words, uint64_t key)
+    {
+        palettes_ = words;
+        palettes_key_ = key;
+    }
+    uint64_t palettes_key() const { return palettes_key_; }
     /* keep each picture's placed draws, and give a draw that matches one of
      * the last picture's in all it reads that one's corners again, rather
      * than place and light its points anew. a host turns it on before its
