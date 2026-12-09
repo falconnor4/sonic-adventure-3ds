@@ -604,24 +604,20 @@ bool resident_upload(void *context, uint32_t slot, const pc::LitCorner *corners,
  * (github.com/devkitPro/citro3d/blob/v1.7.1/source/uniforms.c) */
 void send_resident_uniforms(const Backend &b, const float *w, const float *l)
 {
-    double m[4][4];
     C3D_FVec *rows = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_place];
     C3D_FVec *light = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_light];
+    /* in floats: the PICA200 takes the rows in 24 bits, and the draw's point
+     * goes less the camera's before any product, so a far point keeps its
+     * place. the VFP's doubles took 1% of an Old 3DS frame here */
+    const float t[3] = {w[3] - b.camera[0], w[7] - b.camera[1], w[11] - b.camera[2]};
 
     for (int i = 0; i < 4; i++) {
         const float *p = &b.world_place[i * 4];
 
-        for (int j = 0; j < 3; j++) {
-            m[i][j] = (double)p[0] * w[j] + (double)p[1] * w[4 + j] + (double)p[2] * w[8 + j];
-        }
-        m[i][3] = (double)p[0] * (w[3] - b.camera[0]) + (double)p[1] * (w[7] - b.camera[1]) +
-                  (double)p[2] * (w[11] - b.camera[2]) + p[3];
-    }
-    for (int i = 0; i < 4; i++) {
-        rows[i].x = (float)m[i][0];
-        rows[i].y = (float)m[i][1];
-        rows[i].z = (float)m[i][2];
-        rows[i].w = (float)m[i][3];
+        rows[i].x = p[0] * w[0] + p[1] * w[4] + p[2] * w[8];
+        rows[i].y = p[0] * w[1] + p[1] * w[5] + p[2] * w[9];
+        rows[i].z = p[0] * w[2] + p[1] * w[6] + p[2] * w[10];
+        rows[i].w = p[0] * t[0] + p[1] * t[1] + p[2] * t[2] + p[3];
     }
     /* the normals come times LIT_NORMAL_SCALE, so the light goes divided by
      * it. the palette's row's middle, of the texture's 8. the PICA200's t
