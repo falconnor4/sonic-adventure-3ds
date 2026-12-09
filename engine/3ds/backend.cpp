@@ -1260,9 +1260,27 @@ void render(Backend &b)
             guard(&b.corners[sent], batch.count / 3 * 3, screen_safe);
             under.push_back(Placed{&batch, sent, batch.count / 3 * 3});
         } else {
-            for (uint32_t i = 0; i < batch.count; i++) {
-                place(vertices[batch.first + i], screen, u.view, b.lens, b.camera,
-                      b.corners[sent + i]);
+            if (screen) {
+                for (uint32_t i = 0; i < batch.count; i++) {
+                    place(vertices[batch.first + i], true, u.view, b.lens, b.camera,
+                          b.corners[sent + i]);
+                }
+            } else {
+                /* place's world corner, the camera in registers: a store
+                 * through out might otherwise name it */
+                const float cx = b.camera[0], cy = b.camera[1], cz = b.camera[2];
+                const pc::Vertex *__restrict from = &vertices[batch.first];
+                Corner *__restrict to = &b.corners[sent];
+
+                for (uint32_t i = 0; i < batch.count; i++) {
+                    to[i].at[0] = from[i].at[0] - cx;
+                    to[i].at[1] = from[i].at[1] - cy;
+                    to[i].at[2] = from[i].at[2] - cz;
+                    to[i].at[3] = 1.0F;
+                    to[i].uv[0] = from[i].uv[0];
+                    to[i].uv[1] = from[i].uv[1];
+                    to[i].color = from[i].base;
+                }
             }
             bool positions_bounded = !screen && bounded_camera &&
                                      (batch.state.flags & pc::BATCH_BOUNDED_WORLD);
