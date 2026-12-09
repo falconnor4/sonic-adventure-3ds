@@ -580,6 +580,9 @@ static uint32_t task_runs;
 static const struct task *scene_task; /* the land's task */
 
 #define MESH_MEMOS 512
+#ifdef SA_3DS
+#define MESH_TRUST 8
+#endif
 static struct {
     uint64_t hash;
     const NJS_MODEL *model;
@@ -587,6 +590,12 @@ static struct {
     /* the run of the land's task that found the model's bytes the hash's,
      * or 0: within it a draw of the model takes the hash as it stands */
     uint32_t run;
+#ifdef SA_3DS
+    /* the pictures in a row its bytes matched the snapshot in, and whether
+     * they ever didn't (mesh_of's trust) */
+    uint8_t stable, moved;
+    uint32_t counted; /* the picture whose compare stable last counted */
+#endif
 } mesh_memos[MESH_MEMOS];
 static native_mesh_snapshot mesh_snapshot;
 static uint32_t snapshot_checks, snapshot_matches;
@@ -634,7 +643,7 @@ static uint32_t mesh_word(const uint8_t *at)
 /* Equality covers every input of model_hash, including mutable strip counts,
  * UVs and normals. A missing or changed snapshot takes the ordinary hash path. */
 static int model_snapshot_same(const NJS_MODEL *model, struct set_size *sizes,
-                                const uint8_t *record, uint32_t bytes)
+                                const uint8_t *record, uint32_t bytes, int spans)
 {
     uint32_t points = (uint32_t)model->nbPoint;
 
@@ -643,13 +652,13 @@ static int model_snapshot_same(const NJS_MODEL *model, struct set_size *sizes,
         memcmp(&model->nbMeshset, record + 20, 2) != 0 ||
         memcmp(&model->nbMat, record + 22, 2) != 0 ||
         memcmp(&model->center, record + 24, 16) != 0 ||
-        !mesh_span_same(record, bytes, mesh_word(record), model->points, 12 * points)) {
+        (spans && !mesh_span_same(record, bytes, mesh_word(record), model->points, 12 * points))) {
         return 0;
     }
     uint32_t normals = mesh_word(record + 4);
 
     if ((model->normals != NULL) != (normals != 0) ||
-        (normals && !mesh_span_same(record, bytes, normals, model->normals, 12 * points))) {
+        (spans && normals && !mesh_span_same(record, bytes, normals, model->normals, 12 * points))) {
         return 0;
     }
     uint32_t sets = mesh_word(record + 12) - SA_CAP_INLINE_BASE;
@@ -666,15 +675,16 @@ static int model_snapshot_same(const NJS_MODEL *model, struct set_size *sizes,
         }
         set_size(set, &sizes[i]);
         if (sizes[i].halves > bytes / 2 ||
-            !mesh_span_same(record, bytes, mesh_word(saved + 4),
-                            set->meshes, 2 * sizes[i].halves)) {
+            (spans && !mesh_span_same(record, bytes, mesh_word(saved + 4),
+                                      set->meshes, 2 * sizes[i].halves))) {
             return 0;
         }
         uint32_t uv = mesh_word(saved + 20);
 
         if ((set->vertuv != NULL) != (uv != 0) ||
             (uv && (sizes[i].corners > bytes / 4 ||
-                    !mesh_span_same(record, bytes, uv, set->vertuv, 4 * sizes[i].corners)))) {
+                    (spans && !mesh_span_same(record, bytes, uv, set->vertuv,
+                                              4 * sizes[i].corners))))) {
             return 0;
         }
     }
@@ -732,10 +742,36 @@ static uint32_t mesh_of(const NJS_MODEL *model)
     if (snapshot) {
         snapshot_checks++;
     }
-    if (snapshot && model_snapshot_same(model, sizes, snapshot, snapshot_bytes)) {
+#ifdef SA_3DS
+    /* a model whose bytes matched the snapshot MESH_TRUST pictures in a row,
+     * and never failed to, has its spans compared in one picture of
+     * MESH_TRUST, each memo's in its own; its counts, sizes and center
+     * every draw. the name only chooses what the backend draws, so a change
+     * shows at most MESH_TRUST pictures late, and a model the game moves
+     * keeps every compare */
+    int spans = !snapshot || mesh_memos[memo].moved ||
+                mesh_memos[memo].stable < MESH_TRUST ||
+                ((picture_number + memo) & (MESH_TRUST - 1)) == 0;
+#else
+    int spans = 1;
+#endif
+    if (snapshot && model_snapshot_same(model, sizes, snapshot, snapshot_bytes, spans)) {
         hash = mesh_memos[memo].hash;
         snapshot_matches++;
+#ifdef SA_3DS
+        if (spans && mesh_memos[memo].stable < 255 &&
+            mesh_memos[memo].counted != picture_number) {
+            mesh_memos[memo].stable++;
+            mesh_memos[memo].counted = picture_number;
+        }
+#endif
     } else {
+#ifdef SA_3DS
+        if (snapshot) {
+            mesh_memos[memo].moved = 1;
+            mesh_memos[memo].stable = 0;
+        }
+#endif
         hash = model_hash(model, sizes);
     }
 #ifdef SA_3DS
@@ -752,6 +788,12 @@ static uint32_t mesh_of(const NJS_MODEL *model)
              (uint32_t)model_bytes(model, sizes, mesh_bytes));
     }
     if (mesh_snapshot) {
+#ifdef SA_3DS
+        if (mesh_memos[memo].model != model) {
+            mesh_memos[memo].stable = 0;
+            mesh_memos[memo].moved = 0;
+        }
+#endif
         mesh_memos[memo].model = model;
         mesh_memos[memo].hash = hash;
         mesh_memos[memo].id = id;
