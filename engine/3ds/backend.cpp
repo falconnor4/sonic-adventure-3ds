@@ -591,10 +591,18 @@ bool resident_upload(void *context, uint32_t slot, const pc::LitCorner *corners,
 
 /* place's rows for a resident draw: the picture's world rows times its own
  * matrix, its point less the camera's in the CPU's full floats, as place
- * subtracts it from a world corner */
-void set_resident_place(const Backend &b, const float *w, int place)
+ * subtracts it from a world corner. then its light, l in the draw's own space
+ * and the palette's row. they go straight into the command buffer, the four
+ * rows and the light in one write where the shader keeps them together, as
+ * citro3d's C3D_UpdateUniforms writes a run of dirty uniforms. citro3d's own
+ * copy takes the same values, left clean: a later upload sends what the GPU
+ * holds, and no draw of a resident run scans the uniforms for dirty ones
+ * (github.com/devkitPro/citro3d/blob/v1.7.1/source/uniforms.c) */
+void send_resident_uniforms(const Backend &b, const float *w, const float *l)
 {
     double m[4][4];
+    C3D_FVec *rows = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_place];
+    C3D_FVec *light = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_light];
 
     for (int i = 0; i < 4; i++) {
         const float *p = &b.world_place[i * 4];
@@ -606,8 +614,27 @@ void set_resident_place(const Backend &b, const float *w, int place)
                   (double)p[2] * (w[11] - b.camera[2]) + p[3];
     }
     for (int i = 0; i < 4; i++) {
-        C3D_FVUnifSet(GPU_VERTEX_SHADER, place + i, (float)m[i][0], (float)m[i][1],
-                      (float)m[i][2], (float)m[i][3]);
+        rows[i].x = (float)m[i][0];
+        rows[i].y = (float)m[i][1];
+        rows[i].z = (float)m[i][2];
+        rows[i].w = (float)m[i][3];
+    }
+    /* the normals come times LIT_NORMAL_SCALE, so the light goes divided by
+     * it. the palette's row's middle, of the texture's 8. the PICA200's t
+     * runs up from the texture's last row in memory, where palette_texture
+     * writes palette 7 */
+    light->x = l[0] / pc::LIT_NORMAL_SCALE;
+    light->y = l[1] / pc::LIT_NORMAL_SCALE;
+    light->z = l[2] / pc::LIT_NORMAL_SCALE;
+    light->w = (7.5F - l[3]) * 0.125F;
+    if (b.lit_light == b.lit_place + 4) {
+        GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_place);
+        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(rows), 20);
+    } else {
+        GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_place);
+        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(rows), 16);
+        GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_light);
+        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(light), 4);
     }
 }
 
@@ -901,22 +928,12 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
         }
 
         bool uniforms_changed = false;
+        bool resident_due = false;
         if (s.flags & pc::BATCH_RESIDENT) {
             /* each resident draw's own rows; the next batch sets its own */
             if (placed_world != 2 + (int)s.reserved) {
-                const float *l = b.scene.resident_light(s.reserved);
-
-                set_resident_place(b, b.scene.resident_world(s.reserved), b.lit_place);
-                /* the palette's row's middle, of the texture's 8. the
-                 * PICA200's t runs up from the texture's last row in memory,
-                 * where palette_texture writes palette 7 */
-                /* the normals come times LIT_NORMAL_SCALE, so the light
-                 * goes divided by it */
-                C3D_FVUnifSet(GPU_VERTEX_SHADER, b.lit_light, l[0] / pc::LIT_NORMAL_SCALE,
-                              l[1] / pc::LIT_NORMAL_SCALE, l[2] / pc::LIT_NORMAL_SCALE,
-                              (7.5F - l[3]) * 0.125F);
+                resident_due = true;
                 placed_world = 2 + (int)s.reserved;
-                uniforms_changed = true;
             }
         } else if (world != placed_world) {
             set_place(b, world != 0);
@@ -998,6 +1015,11 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             texture.commands.words[3] = texture.tex.param;
             sa3ds_bound_texture = &texture.tex;
             sa3ds_bound_texture_commands = &texture.commands;
+        }
+        if (resident_due) {
+            send_resident_uniforms(b, b.scene.resident_world(s.reserved),
+                                   b.scene.resident_light(s.reserved));
+            resident_due = false;
         }
         draw_triangles(packet, packet_ready, p.first, p.count, uniforms_changed);
         sa3ds_bound_texture = nullptr;
