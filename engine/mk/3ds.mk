@@ -238,6 +238,8 @@ $(3DS_ASM_C): engine/tools/asm2c.py $(foreach f,$(NATIVE_ASM),$(firstword $(subs
 	$(Q)mkdir -p $(@D)
 	$(Q)python3 engine/tools/asm2c.py $@ $(NATIVE_ASM)
 3DS_ASM_OBJ := $(3DS_DIR)/obj/asm.o
+# FIPR and FTRV inline there, as the numeric build's SA_NUMERIC_NATIVE takes them
+$(3DS_ASM_OBJ): private 3DS_ENGINE_CFLAGS += -DSA_NUMERIC_NATIVE_INLINE
 $(3DS_ASM_OBJ): $(3DS_ASM_C) $(3DS_MK) $(3DS_TREE)/overlaid.txt | $(3DS_DIR)
 	@$(call status,3ds,$<)
 	$(Q)$(TARGET_CC) $(3DS_ENGINE_CFLAGS) $(3DS_ENGINE_INC) -c -o $@ $<
