@@ -192,7 +192,8 @@ face and the palms from the draw list's end; the resident path now keeps
 32,768 frame corners. Check `resident 1` without `corners` the same way as
 the default run.
 
-`resident 1` is experimental and stays off by default. It now takes env-mapped
+The resident path is on by default on an Old 3DS and off on a New 3DS;
+`resident 0` or `resident 1` in the settings overrides either. It takes env-mapped
 opaque palette draws too (the rings among them), their uv made by the lit
 shader from each normal, and a draw's rows, light and env rows go to the GPU
 in one command write. On the Old 3DS route's vsyncs 600 to 1200 it runs
@@ -205,6 +206,26 @@ no room (`engine: no room for a ... texture` in the log), and the hotel and
 the road's edge drew untextured. The resident area now holds 65,536 corners
 of 28 bytes, its normals in 16 bits, which leaves those textures room; at
 vsync 660 the picture matches the default path's within 0.004% of bytes.
+Mystic Ruins still ran short with the area in linear memory: 42 `no room`
+lines for 16 to 64 texel textures and 0.8 MB of linear memory free at the
+least, against 1.7 MB on the plain path. The area now lies in VRAM, which an
+Old 3DS's single-size top target leaves about 4 MB of, and falls back to
+linear memory only where VRAM has no room (the log's `resident corners in
+VRAM` line says which). Mystic Ruins then kept 2.6 MB of linear memory free
+and no `no room` line, and the Old route's vsyncs 600 to 1200 ran 19.60 ms a
+vsync, the same as with the area in linear memory.
+
+An unscripted sweep on Azahar's Old 3DS mode (the settings' stage, no keys
+past the opening's, about 150 seconds each, resident on and off) found no
+`no room` line with the area in VRAM, no geometry overflow and nothing drawn
+wrong in the screenshots of Windy Valley, Twinkle Park, Speed Highway, Red
+Mountain, Sky Deck, Lost World, Ice Cap, Casinopolis, Final Egg, Hot Shelter,
+Station Square and Mystic Ruins. Ice Cap ran 24.6 ms a vsync against 26.9
+off, Final Egg 17.0 against 18.2, Mystic Ruins 22.2 against 22.7; the
+stages that already held 30 fps standing still stayed there. Sonic stood
+still in these runs, so they test memory and drawing, not a level's busiest
+moments.
+
 A run with resident lighting should still show no `no room` lines. The new
 `geometry overflow` log counts these separately from GPU command-buffer
 drops. A zero command-buffer drop count alone does not establish parity.

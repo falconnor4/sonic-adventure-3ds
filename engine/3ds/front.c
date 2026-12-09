@@ -86,9 +86,10 @@ int sa3ds_antialias = -1;
  * frames into two pictures, its logic still at 30. settings.txt's "fps 30"
  * keeps one picture a frame */
 int sa3ds_fps = 60;
-/* the resident area's draws (backend.cpp), which settings.txt's "resident 1"
- * turns on */
-int sa3ds_resident;
+/* the resident area's draws (backend.cpp): settings.txt's "resident 0" or
+ * "resident 1" chooses, and by default an Old 3DS, whose CPU the vertices'
+ * placing costs most, hands them to the GPU and a New 3DS keeps them */
+int sa3ds_resident = -1;
 /* the backend's grouping of opaque batches by state (backend.cpp), which
  * settings.txt's "batchsort 0" turns off */
 int sa3ds_batch_sort = 1;
@@ -425,6 +426,9 @@ void native_play_open(const char *disc, int recorded)
     sa3ds_has_core2 = R_SUCCEEDED(model_result) && new_model;
     if (sa3ds_antialias < 0) {
         sa3ds_antialias = sa3ds_has_core2;
+    }
+    if (sa3ds_resident < 0) {
+        sa3ds_resident = !sa3ds_has_core2;
     }
     if (!sa3ds_has_core2) {
         sa3ds_drawing_thread = 0;

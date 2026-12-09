@@ -121,6 +121,8 @@ constexpr uint32_t RESIDENT_CORNERS_OLD = 1U << 16;
  * palms from the draw list's end */
 constexpr uint32_t MOST_CORNERS_OLD_RESIDENT = 1U << 15;
 uint32_t resident_corners = 0;
+/* the resident area lies in VRAM, which needs no flush of the CPU's cache */
+bool lit_in_vram = false;
 constexpr uint32_t NO_VIEW = UINT32_MAX;
 /* the most materials a draw's list may hold */
 constexpr uint32_t MOST_MATERIALS = 4096;
@@ -585,7 +587,9 @@ bool resident_upload(void *context, uint32_t slot, const pc::LitCorner *corners,
         }
     }
     memcpy(out, corners, count * sizeof *out);
-    GSPGPU_FlushDataCache(out, count * sizeof *out);
+    if (!lit_in_vram) {
+        GSPGPU_FlushDataCache(out, count * sizeof *out);
+    }
     return true;
 }
 
@@ -1399,7 +1403,14 @@ sa_result sa::backend_create(sa_engine &engine)
         return SA_ERR_FULL;
     }
     if (resident_corners != 0) {
-        b->lit = static_cast<pc::LitCorner *>(linearAlloc(resident_corners * sizeof(pc::LitCorner)));
+        /* in VRAM where it has room: the GPU reads a vertex buffer there as
+         * well, and the textures, which an Old 3DS's linear memory runs short
+         * of (Mystic Ruins), keep its 1.8 MB. the CPU writes VRAM uncached */
+        b->lit = static_cast<pc::LitCorner *>(vramAlloc(resident_corners * sizeof(pc::LitCorner)));
+        lit_in_vram = b->lit != nullptr;
+        if (!lit_in_vram) {
+            b->lit = static_cast<pc::LitCorner *>(linearAlloc(resident_corners * sizeof(pc::LitCorner)));
+        }
         b->lit_dvlb = DVLB_ParseFile((u32 *)lit_v_shbin, lit_v_shbin_size);
         if (b->lit == nullptr || b->lit_dvlb == nullptr) {
             resident_corners = 0;
@@ -1423,8 +1434,9 @@ sa_result sa::backend_create(sa_engine &engine)
         b->resident.size = resident_corners;
         b->resident.upload = resident_upload;
         b->scene.resident(&b->resident);
-        fprintf(stderr, "engine: %lu resident corners, %lu a frame\n",
-                (unsigned long)resident_corners, (unsigned long)most_corners);
+        fprintf(stderr, "engine: %lu resident corners in %s, %lu a frame\n",
+                (unsigned long)resident_corners, lit_in_vram ? "VRAM" : "linear memory",
+                (unsigned long)most_corners);
     }
     BufInfo_Init(&b->buffers);
     BufInfo_Add(&b->buffers, b->corners, sizeof(Corner), 3, 0x210);
