@@ -1282,22 +1282,21 @@ static int words_same(const void *a_words, const void *b_words, size_t count)
  * adapter keeps only the last, so a value held before gets a new version too */
 static void snap_palettes(void)
 {
-    static uint32_t last[sizeof palettes_words / 4];
-
     _Static_assert(sizeof palettes_words == sizeof sa1_live_colors,
                    "the capture's palettes aren't the layer's");
-    memcpy(palettes_words, sa1_live_colors, sizeof palettes_words);
-    if (palettes_id < 0 ||
-        !words_same(last, palettes_words, sizeof last / sizeof last[0])) {
-        uint32_t id = (uint32_t)++palettes_id;
-        /* sa_cap_palettes' head and id, which its words follow */
-        uint8_t record[offsetof(sa_cap_palettes, words)];
-
-        memcpy(last, palettes_words, sizeof last);
-        memcpy(record + offsetof(sa_cap_palettes, palettes), &id, sizeof id);
-        emit(SA_CAP_PALETTES, record, sizeof record, palettes_words,
-             sizeof palettes_words);
+    /* palettes_words holds the last version given, which nothing else
+     * writes: words that still match it need no copy */
+    if (palettes_id >= 0 &&
+        words_same(palettes_words, sa1_live_colors, sizeof palettes_words / 4)) {
+        return;
     }
+    uint32_t id = (uint32_t)++palettes_id;
+    /* sa_cap_palettes' head and id, which its words follow */
+    uint8_t record[offsetof(sa_cap_palettes, words)];
+
+    memcpy(palettes_words, sa1_live_colors, sizeof palettes_words);
+    memcpy(record + offsetof(sa_cap_palettes, palettes), &id, sizeof id);
+    emit(SA_CAP_PALETTES, record, sizeof record, palettes_words, sizeof palettes_words);
 }
 
 /* the palettes ahead of a palette draw of points points under palette. the

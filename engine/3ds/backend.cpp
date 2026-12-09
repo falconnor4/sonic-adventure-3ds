@@ -2264,23 +2264,25 @@ sa_result sa_present_palettes(sa_engine *engine, const sa_palettes *palettes)
         return SA_ERR_INVALID;
     }
     Backend &b = backend(*engine);
+    /* each picture opens with its palettes, the last picture's as a rule:
+     * the same words keep their key and their texture, with no hash or
+     * compare of the texture's rows again, and the scene reads them from
+     * last, which changes only here, as a picture's draws are placed in
+     * their calls */
+    static uint32_t last[sizeof palettes->words / 4];
+    static uint64_t last_key;
+    static bool kept;
+
+    if (kept && words_equal(last, palettes->words, sizeof last / 4)) {
+        b.scene.palettes(last, last_key);
+        return SA_OK;
+    }
     void *copy = b.picture->take(sizeof palettes->words, 4);
 
     if (copy == nullptr) {
         return SA_ERR_FULL;
     }
     memcpy(copy, palettes->words, sizeof palettes->words);
-    /* each picture opens with its palettes, the last picture's as a rule:
-     * the same words keep their key and their texture, with no hash or
-     * compare of the texture's rows again */
-    static uint32_t last[sizeof palettes->words / 4];
-    static uint64_t last_key;
-    static bool kept;
-
-    if (kept && words_equal(last, palettes->words, sizeof last / 4)) {
-        b.scene.palettes(static_cast<const uint32_t *>(copy), last_key);
-        return SA_OK;
-    }
     b.scene.palettes(static_cast<const uint32_t *>(copy));
     if (resident_corners != 0) {
         palette_texture(b, palettes->words);
