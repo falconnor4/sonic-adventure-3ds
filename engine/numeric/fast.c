@@ -424,13 +424,15 @@ float sa_fipr(const float a[4], const float b[4])
     factor factors[4];
     unsigned int zeros;
     uint32_t special = 0;
-    int n = factors_of(b, factors, &zeros);
+    int n;
     uint32_t word;
 
+    /* before factors_of, whose stores the compiler keeps */
 #ifdef SA_NUMERIC_NATIVE
     (void)factors, (void)zeros, (void)special, (void)n, (void)word;
     return native_fipr(a, b);
 #endif
+    n = factors_of(b, factors, &zeros);
 
     if (n < 0 || special_under_zeros(zeros, a, 1, 1) != 0) {
         return ref_fipr(a, b);
@@ -444,15 +446,17 @@ void sa_ftrv(const float m[16], const float v[4], float out[4])
     factor factors[4];
     unsigned int zeros;
     uint32_t special = 0;
-    int n = factors_of(v, factors, &zeros);
+    int n;
     uint32_t ob[4];
     int i;
 
+    /* before factors_of, whose stores the compiler keeps */
 #ifdef SA_NUMERIC_NATIVE
     (void)factors, (void)zeros, (void)special, (void)n, (void)ob, (void)i;
     native_ftrv(m, v, out);
     return;
 #endif
+    n = factors_of(v, factors, &zeros);
 
     if (n >= 0 && special_under_zeros(zeros, m, 4, 4) == 0) {
         for (i = 0; i < 4; i++) {
@@ -660,13 +664,15 @@ float sa_fipr(const float a[4], const float b[4])
     factor factors[4];
     unsigned int zeros;
     uint32_t special = 0;
-    int n = factors_of(b, factors, &zeros);
+    int n;
     uint32_t word;
 
+    /* before factors_of, whose stores the compiler keeps */
 #ifdef SA_NUMERIC_NATIVE
     (void)factors, (void)zeros, (void)special, (void)n, (void)word;
     return native_fipr(a, b);
 #endif
+    n = factors_of(b, factors, &zeros);
 
     if (n < 0 || special_under_zeros(zeros, a, 1, 1) != 0) {
         return ref_fipr(a, b);
@@ -680,15 +686,17 @@ void sa_ftrv(const float m[16], const float v[4], float out[4])
     factor factors[4];
     unsigned int zeros;
     uint32_t special = 0;
-    int n = factors_of(v, factors, &zeros);
+    int n;
     uint32_t ob[4];
     int i;
 
+    /* before factors_of, whose stores the compiler keeps */
 #ifdef SA_NUMERIC_NATIVE
     (void)factors, (void)zeros, (void)special, (void)n, (void)ob, (void)i;
     native_ftrv(m, v, out);
     return;
 #endif
+    n = factors_of(v, factors, &zeros);
 
     if (n >= 0 && special_under_zeros(zeros, m, 4, 4) == 0) {
         for (i = 0; i < 4; i++) {
