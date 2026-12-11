@@ -61,8 +61,8 @@ lies on white.
 
 The CIA's exheader is a New 3DS title's: platform SNAKE with a KTR- product
 code, the Old 3DS's standard 64 MB mode, and the New 3DS's 124 MB, 804 MHz and
-L2 cache, and its icon carries the New 3DS only flag (0x1000), as a retail
-New 3DS title's does (the probes below got 124 MB with it and without). A
+L2 cache. Its icon carries no New 3DS only flag (0x1000), which an Old 3DS
+refuses a title for: the probes below got 124 MB with it and without. A
 title ID marked New 3DS only (`000400002F5A3100`, makerom's `UseKtrProgramId`)
 fails to install with AM's 0xD8E0806A, so the ID stays `000400000F5A3100`. An
 Old 3DS mode other than the standard one, a developer unit's layout, made the
@@ -225,6 +225,21 @@ off, Final Egg 17.0 against 18.2, Mystic Ruins 22.2 against 22.7; the
 stages that already held 30 fps standing still stayed there. Sonic stood
 still in these runs, so they test memory and drawing, not a level's busiest
 moments.
+
+The resident path is a visual approximation, not the plain path's colors:
+the plain path looks up each corner's palette color and blends the colors
+across a triangle, while the lit shader blends the palette coordinate and
+samples the palette texture (nearest) at each pixel. The corners match, but
+inside a triangle a palette that isn't a straight ramp can show colors the
+plain path's blend never makes. That is why it stays off on a New 3DS.
+
+The resident path keeps the GPU's limits: a draw's rows, light and env rows
+must be finite and short of 2^24, as a placed corner must, or the draw goes
+undrawn, as `guard` collapses a corner it can't take. The ring of resident
+corners never overwrites an entry the open picture or the one before it
+draws, since the GPU may still read the last picture's until
+`C3D_FrameBegin` waits for it, and the palette texture's texels are written
+after that wait for the same reason.
 
 A run with resident lighting should still show no `no room` lines. The new
 `geometry overflow` log counts these separately from GPU command-buffer

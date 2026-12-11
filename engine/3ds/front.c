@@ -91,8 +91,10 @@ int sa3ds_fps = 60;
  * placing costs most, hands them to the GPU and a New 3DS keeps them */
 int sa3ds_resident = -1;
 /* the backend's grouping of opaque batches by state (backend.cpp), which
- * settings.txt's "batchsort 0" turns off */
-int sa3ds_batch_sort = 1;
+ * settings.txt's "batchsort 1" turns on. it stays off by default: it saved
+ * no time in Old 3DS mode's Emerald Coast route, and two opaque surfaces at
+ * one depth would trade places under it */
+int sa3ds_batch_sort = 0;
 /* settings.txt's "corners N": at most N corners a frame, for tests of the
  * geometry-overflow counter. 0 keeps the console's own */
 int sa3ds_corner_limit;

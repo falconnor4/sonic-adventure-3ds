@@ -273,6 +273,7 @@ private:
     /* the earliest corner of an entry the open picture draws: no upload
      * may pass over it */
     uint64_t resident_used_from_ = UINT64_MAX;
+    uint64_t resident_last_from_ = UINT64_MAX;
     std::vector<Vertex> bake_vertices_;
     std::vector<uint32_t> bake_points_; /* each baked corner's point */
     std::vector<LitCorner> bake_lit_;

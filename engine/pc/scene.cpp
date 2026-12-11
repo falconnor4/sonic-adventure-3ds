@@ -242,7 +242,7 @@ bool mesh_view(const void *bytes, uint32_t size, MeshView &view)
         uint32_t bits;
 
         memcpy(&bits, &view.points[i], sizeof bits);
-        if ((bits & 0x7fffffffU) > ((127U + 20U) << 23)) {
+        if ((bits & 0x7fffffffU) > ((127U + 16U) << 23)) {
             view.bounded_points = false;
             break;
         }
@@ -522,6 +522,10 @@ void Scene::begin(const sa_picture &picture)
 {
 #ifdef SA_3DS
     resident_worlds_.clear();
+    /* the GPU may still read the last picture's entries until the backend
+     * waits for it, after this picture's uploads: they stay as the open
+     * picture's do */
+    resident_last_from_ = resident_used_from_;
     resident_used_from_ = UINT64_MAX;
     /* forget entries the ring has passed over, now and then */
     if (resident_host_ != nullptr && residents_.size() > 4096) {
@@ -821,8 +825,11 @@ bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
             at += size - slot;
             slot = 0;
         }
-        /* an upload never passes over an entry the open picture draws */
-        if (resident_used_from_ != UINT64_MAX && at + count > resident_used_from_ + size) {
+        /* an upload never passes over an entry the open picture draws, nor
+         * one the last picture drew, which the GPU may be reading */
+        uint64_t kept_from = std::min(resident_used_from_, resident_last_from_);
+
+        if (kept_from != UINT64_MAX && at + count > kept_from + size) {
             resident_refused_++;
             return false;
         }
@@ -899,12 +906,14 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                    w[8 + k] * shade.light[2];
     }
 #ifdef SA_3DS
-    /* Each row has three products at most 2^20 * 2^10, plus a translation
-     * at most 2^30. Even with float rounding the result is short of 2^33.
-     * Replayed runs retain the proof for the vertices they actually reuse. */
+    /* Each row has three products at most 2^16 * 2^4, plus a translation
+     * at most 2^22: 7 * 2^20 at most, short of 2^23 even with float
+     * rounding. Less a camera within +/-2^23 (backend.cpp), a corner stays
+     * short of the 2^24 the GPU's guard takes. Replayed runs retain the
+     * proof for the vertices they actually reuse. */
     bool bounded_world = mesh.bounded_points;
     for (int i = 0; i < 12 && bounded_world; i++) {
-        bounded_world = fabsf(w[i]) <= (i % 4 == 3 ? 0x1p30F : 0x1p10F);
+        bounded_world = fabsf(w[i]) <= (i % 4 == 3 ? 0x1p22F : 0x1p4F);
     }
 #endif
     uint32_t points = mesh.count;

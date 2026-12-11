@@ -206,6 +206,8 @@ struct Backend {
     int lit_eye = 0, lit_place = 0, lit_light = 0, lit_env = 0, lit_sel = 0;
     C3D_Tex palette_tex;
     bool palette_made = false;
+    /* palette_words newer than the texture's texels */
+    bool palette_due = false;
     uint32_t palette_words[SA_PALETTES * SA_PALETTE_ENTRIES * 2] = {};
     std::vector<Resource> resources;
     /* textures by index - 1, and the indices free for reuse. a texture
@@ -579,8 +581,8 @@ bool resident_upload(void *context, uint32_t slot, const pc::LitCorner *corners,
     for (uint32_t i = 0; i < count; i++) {
         const pc::LitCorner &c = corners[i];
 
-        /* the PICA200's 24-bit floats take a point and a normal this side
-         * of 2^40, and a texture coordinate inside UV_SPAN */
+        /* the PICA200's 24-bit floats take a point this side of 2^24,
+         * and a texture coordinate inside UV_SPAN */
         if (!sendable(c.at[0], c.at[1], c.at[2]) ||
             !(fabsf(c.uv[0]) < UV_FAR && fabsf(c.uv[1]) < UV_FAR)) {
             return false;
@@ -602,10 +604,12 @@ bool resident_upload(void *context, uint32_t slot, const pc::LitCorner *corners,
  * copy takes the same values, left clean: a later upload sends what the GPU
  * holds, and no draw of a resident run scans the uniforms for dirty ones
  * (github.com/devkitPro/citro3d/blob/v1.7.1/source/uniforms.c) */
-void send_resident_uniforms(const Backend &b, const float *w, const float *l)
+/* the 28 floats send_resident_uniforms writes, in its order: the rows (16),
+ * the light (4) and the env map's rows (8). false where one isn't sendable's,
+ * finite and short of 2^24: the shader multiplies a corner by the rows, as it
+ * does a world corner by world_place's, which hold to the same bound */
+bool resident_rows(const Backend &b, const float *w, const float *l, float *out)
 {
-    C3D_FVec *rows = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_place];
-    C3D_FVec *light = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_light];
     /* in floats: the PICA200 takes the rows in 24 bits, and the draw's point
      * goes less the camera's before any product, so a far point keeps its
      * place. the VFP's doubles took 1% of an Old 3DS frame here */
@@ -614,34 +618,70 @@ void send_resident_uniforms(const Backend &b, const float *w, const float *l)
     for (int i = 0; i < 4; i++) {
         const float *p = &b.world_place[i * 4];
 
-        rows[i].x = p[0] * w[0] + p[1] * w[4] + p[2] * w[8];
-        rows[i].y = p[0] * w[1] + p[1] * w[5] + p[2] * w[9];
-        rows[i].z = p[0] * w[2] + p[1] * w[6] + p[2] * w[10];
-        rows[i].w = p[0] * t[0] + p[1] * t[1] + p[2] * t[2] + p[3];
+        out[i * 4] = p[0] * w[0] + p[1] * w[4] + p[2] * w[8];
+        out[i * 4 + 1] = p[0] * w[1] + p[1] * w[5] + p[2] * w[9];
+        out[i * 4 + 2] = p[0] * w[2] + p[1] * w[6] + p[2] * w[10];
+        out[i * 4 + 3] = p[0] * t[0] + p[1] * t[1] + p[2] * t[2] + p[3];
     }
     /* the normals come times LIT_NORMAL_SCALE, so the light goes divided by
      * it. the palette's row's middle, of the texture's 8. the PICA200's t
      * runs up from the texture's last row in memory, where palette_texture
      * writes palette 7 */
-    light->x = l[0] / pc::LIT_NORMAL_SCALE;
-    light->y = l[1] / pc::LIT_NORMAL_SCALE;
-    light->z = l[2] / pc::LIT_NORMAL_SCALE;
-    light->w = (7.5F - l[3]) * 0.125F;
+    out[16] = l[0] / pc::LIT_NORMAL_SCALE;
+    out[17] = l[1] / pc::LIT_NORMAL_SCALE;
+    out[18] = l[2] / pc::LIT_NORMAL_SCALE;
+    out[19] = (7.5F - l[3]) * 0.125F;
     /* the env map's rows: the view's first two rows times the draw's turn,
      * which Scene::placed applies to a normal in two steps */
-    C3D_FVec *env = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_env];
     const float *v = b.scene.world_to_view();
-    float e[2][3];
 
     for (int r = 0; r < 2; r++) {
         for (int k = 0; k < 3; k++) {
-            e[r][k] = (v[r * 4] * w[k] + v[r * 4 + 1] * w[4 + k] + v[r * 4 + 2] * w[8 + k]) /
-                      pc::LIT_NORMAL_SCALE;
+            out[20 + r * 4 + k] =
+                (v[r * 4] * w[k] + v[r * 4 + 1] * w[4 + k] + v[r * 4 + 2] * w[8 + k]) /
+                pc::LIT_NORMAL_SCALE;
         }
-        env[r].x = e[r][0];
-        env[r].y = e[r][1];
-        env[r].z = e[r][2];
-        env[r].w = 0.0F;
+        out[20 + r * 4 + 3] = 0.0F;
+    }
+    for (int i = 0; i < 28; i += 4) {
+        if (!sendable(out[i], out[i + 1], out[i + 2]) || !sendable(out[i + 3], 0.0F, 0.0F)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* place's rows for a resident draw, as resident_rows made them: the
+ * picture's world rows times its own matrix, its point less the camera's in
+ * the CPU's full floats, as place subtracts it from a world corner. then its
+ * light, l in the draw's own space and the palette's row. they go straight
+ * into the command buffer, the four rows and the light in one write where the
+ * shader keeps them together, as citro3d's C3D_UpdateUniforms writes a run of
+ * dirty uniforms. citro3d's own copy takes the same values, left clean: a
+ * later upload sends what the GPU holds, and no draw of a resident run scans
+ * the uniforms for dirty ones
+ * (github.com/devkitPro/citro3d/blob/v1.7.1/source/uniforms.c) */
+void send_resident_uniforms(const Backend &b, const float *made)
+{
+    C3D_FVec *rows = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_place];
+    C3D_FVec *light = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_light];
+    C3D_FVec *env = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_env];
+
+    for (int i = 0; i < 4; i++) {
+        rows[i].x = made[i * 4];
+        rows[i].y = made[i * 4 + 1];
+        rows[i].z = made[i * 4 + 2];
+        rows[i].w = made[i * 4 + 3];
+    }
+    light->x = made[16];
+    light->y = made[17];
+    light->z = made[18];
+    light->w = made[19];
+    for (int r = 0; r < 2; r++) {
+        env[r].x = made[20 + r * 4];
+        env[r].y = made[21 + r * 4];
+        env[r].z = made[22 + r * 4];
+        env[r].w = made[23 + r * 4];
     }
     if (b.lit_light == b.lit_place + 4 && b.lit_env == b.lit_place + 5) {
         GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_place);
@@ -711,6 +751,19 @@ void palette_texture(Backend &b, const uint32_t *words)
         return;
     }
     memcpy(b.palette_words, words, sizeof b.palette_words);
+    b.palette_due = true;
+}
+
+/* the palette texture's texels from palette_texture's words, once
+ * C3D_FrameBegin has waited for the GPU: the last picture may sample them
+ * until then */
+void write_palette_texture(Backend &b)
+{
+    if (!b.palette_due) {
+        return;
+    }
+    b.palette_due = false;
+    const uint32_t *words = b.palette_words;
     uint32_t *texels = static_cast<uint32_t *>(b.palette_tex.data);
 
     for (uint32_t p = 0; p < SA_PALETTES; p++) {
@@ -937,6 +990,9 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
      * of citro3d's calls marks state the next draw sends the GPU again */
     float shown = NAN;
     int placed_world = -1;
+    /* the resident draw in hand: its rows, and whether the GPU can take them */
+    bool resident_bad = false;
+    float resident_made[28];
     uint32_t bound = UINT32_MAX, sampled = UINT32_MAX, combined = UINT32_MAX;
     uint32_t blended = UINT32_MAX, tested = UINT32_MAX;
     bool packet_ready = false;
@@ -988,10 +1044,20 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
         bool uniforms_changed = false;
         bool resident_due = false;
         if (s.flags & pc::BATCH_RESIDENT) {
-            /* each resident draw's own rows; the next batch sets its own */
+            /* each resident draw's own rows; the next batch sets its own. a
+             * draw whose rows the GPU can't take goes undrawn, as guard
+             * collapses a placed triangle it can't take */
             if (placed_world != 2 + (int)s.reserved) {
                 resident_due = true;
                 placed_world = 2 + (int)s.reserved;
+                resident_bad = !resident_rows(b, b.scene.resident_world(s.reserved),
+                                              b.scene.resident_light(s.reserved), resident_made);
+                if (resident_bad) {
+                    unsent_triangles += p.count / 3;
+                }
+            }
+            if (resident_bad) {
+                continue;
             }
         } else if (world != placed_world) {
             set_place(b, world != 0);
@@ -1075,8 +1141,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             sa3ds_bound_texture_commands = &texture.commands;
         }
         if (resident_due) {
-            send_resident_uniforms(b, b.scene.resident_world(s.reserved),
-                                   b.scene.resident_light(s.reserved));
+            send_resident_uniforms(b, resident_made);
             resident_due = false;
         }
         if (lit && env_sent != ((s.flags & pc::BATCH_ENV) != 0)) {
@@ -1159,6 +1224,7 @@ void render(Backend &b)
     /* no wait for a vblank: the runner paces the game's frames itself */
     sa3ds_draw_step = 2;
     C3D_FrameBegin(0);
+    write_palette_texture(b);
     sa3ds_draw_step = 3;
     sa3ds_ticks_begin += sa3ds_profile_tick() - begin_at;
     uint64_t part_at = sa3ds_profile_tick();
@@ -1182,23 +1248,28 @@ void render(Backend &b)
     if (b.world_bad) {
         unsent_views++;
     }
-    /* A proved world corner is short of 2^33. Subtracting a camera within
-     * +/-2^33 stays short of 2^34, well inside guard's 2^40 threshold. */
-    bool bounded_camera = fabsf(b.camera[0]) <= 0x1p33F &&
-                          fabsf(b.camera[1]) <= 0x1p33F &&
-                          fabsf(b.camera[2]) <= 0x1p33F;
+    /* A proved world corner is short of 7 * 2^20 (scene.cpp). Subtracting
+     * a camera within +/-2^23 stays short of 15 * 2^20, inside the 2^24
+     * that sendable takes. */
+    bool bounded_camera = fabsf(b.camera[0]) <= 0x1p23F &&
+                          fabsf(b.camera[1]) <= 0x1p23F &&
+                          fabsf(b.camera[2]) <= 0x1p23F;
     /* the batches in the order they go. a run of opaque world batches goes
      * grouped by state, its texture first, keeping the draws' order among
      * equals: depth decides what an opaque world triangle covers, whatever
      * the order, and grouped batches' corners lie together, so those of one
      * state go as one draw. the screen's, the blends and resident batches
-     * stay where they stand, and end a run. settings.txt's "batchsort 0"
-     * keeps the scene's order */
+     * stay where they stand, and end a run. settings.txt's "batchsort 1"
+     * turns it on; by default the batches keep the scene's order */
     static std::vector<const pc::Batch *> order;
     size_t run = 0;
+    /* only batches that write depth, where depth decides what covers: one
+     * that writes none, a decal and an offset surface lean on the draws'
+     * order, and keep it */
     auto sortable = [](const pc::Batch &batch) {
-        return (batch.state.flags & pc::BATCH_SCREEN) == 0 &&
-               (batch.state.flags & pc::BATCH_OPAQUE) != 0 && !batch.state.blend;
+        return (batch.state.flags & (pc::BATCH_SCREEN | pc::BATCH_DECAL | pc::BATCH_OFFSET)) == 0 &&
+               (batch.state.flags & pc::BATCH_OPAQUE) != 0 && !batch.state.blend &&
+               batch.state.depth_write;
     };
     auto end_run = [&]() {
         std::stable_sort(order.begin() + run, order.end(),
