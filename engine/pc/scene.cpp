@@ -789,10 +789,19 @@ bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
     const uint32_t size = resident_host_->size;
     auto found = residents_.find(id);
     ResidentEntry *entry = nullptr;
+    /* an entry past half the ring's age goes again at its head, where it can:
+     * one drawn every picture would otherwise hold the ring's tail, and once
+     * the ring came round to it, no draw could upload again. where the
+     * upload can't go, the old one still serves */
+    ResidentEntry *aged = nullptr;
 
     if (found != residents_.end() && memcmp(&found->second.key, &key, sizeof key) == 0 &&
         resident_at_ <= found->second.at + size) {
-        entry = &found->second;
+        if (resident_at_ <= found->second.at + size / 2) {
+            entry = &found->second;
+        } else {
+            aged = &found->second;
+        }
     }
     if (entry == nullptr) {
         static const float identity[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
@@ -819,7 +828,11 @@ bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
 
         if (count == 0 || count > size) {
             resident_refused_++;
-            return false;
+            if (aged == nullptr) {
+                return false;
+            }
+            entry = aged;
+            goto drawn;
         }
         if (slot + count > size) {
             at += size - slot;
@@ -831,11 +844,19 @@ bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
 
         if (kept_from != UINT64_MAX && at + count > kept_from + size) {
             resident_refused_++;
-            return false;
+            if (aged == nullptr) {
+                return false;
+            }
+            entry = aged;
+            goto drawn;
         }
         if (bake_points_.size() != count) {
             resident_refused_++;
-            return false;
+            if (aged == nullptr) {
+                return false;
+            }
+            entry = aged;
+            goto drawn;
         }
         bake_lit_.resize(count);
         for (uint32_t i = 0; i < count; i++) {
@@ -850,7 +871,11 @@ bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
             for (int k = 0; k < 3; k++) {
                 if (!(fabsf(n[k]) < 1.999F)) {
                     resident_refused_++;
-                    return false;
+                    if (aged == nullptr) {
+                        return false;
+                    }
+                    entry = aged;
+                    goto drawn;
                 }
                 out.normal[k] = static_cast<int16_t>(lrintf(n[k] * LIT_NORMAL_SCALE));
             }
@@ -858,7 +883,11 @@ bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
         }
         if (!resident_host_->upload(resident_host_->context, slot, bake_lit_.data(), count)) {
             resident_refused_++;
-            return false;
+            if (aged == nullptr) {
+                return false;
+            }
+            entry = aged;
+            goto drawn;
         }
         resident_at_ = at + count;
         resident_uploaded_ += count;
@@ -870,6 +899,7 @@ bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
         made.batches = bake_batches_;
         entry = &made;
     }
+drawn:
     ResidentWorld world;
     uint32_t slot = static_cast<uint32_t>(entry->at % size);
 
