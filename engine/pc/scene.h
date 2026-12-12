@@ -235,6 +235,10 @@ private:
     void lines(const sa_triangles &t, const sa_point *points,
                const State &state);
 
+    /* the vertices a picture's list takes at first: fewer go through it
+     * where the resident draws take most of a picture's corners. 0 takes
+     * START_VERTICES */
+    uint32_t start_vertices_ = 0;
 #ifdef SA_3DS
     bool resident_draw(const sa_draw &d, const MeshView &mesh,
                        const sa_material *materials, const uint32_t *textures,
@@ -263,9 +267,6 @@ private:
         float light[4];
     };
     const ResidentHost *resident_host_ = nullptr;
-    /* the vertices a picture's list takes at first: fewer go through it
-     * where the resident draws take most of a picture's corners */
-    uint32_t start_vertices_ = 0;
     bool baking_ = false;
     std::unordered_map<uint64_t, ResidentEntry> residents_;
     std::vector<ResidentWorld> resident_worlds_;
