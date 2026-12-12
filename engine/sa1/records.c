@@ -1380,6 +1380,25 @@ static uint32_t palettes_seen = UINT32_MAX;
 static uint32_t palettes_blocks;
 static size_t palettes_offsets;
 
+/* words_same of every other word, from a and b on: count words compared */
+static int halves_same(const uint32_t *a, const uint32_t *b, size_t count)
+{
+    for (size_t i = 0; i + 4 <= count; i += 4) {
+        uint32_t d = (a[2 * i] ^ b[2 * i]) | (a[2 * i + 2] ^ b[2 * i + 2]) |
+                     (a[2 * i + 4] ^ b[2 * i + 4]) | (a[2 * i + 6] ^ b[2 * i + 6]);
+
+        if (d != 0) {
+            return 0;
+        }
+    }
+    for (size_t i = count & ~(size_t)3; i < count; i++) {
+        if (a[2 * i] != b[2 * i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static void palettes_drawn(uint32_t palette, int32_t points, int specular)
 {
     enum { PALETTE_WORDS = SA_CAP_PALETTE_ENTRIES * 2 };
@@ -1389,8 +1408,12 @@ static void palettes_drawn(uint32_t palette, int32_t points, int specular)
                      : points > SA_CAP_UNLIT_OFFSETS ? SA_CAP_UNLIT_OFFSETS
                                                      : (size_t)points;
 
-    /* the blocks the draw reads, palette and, where specular, the next */
-    uint32_t blocks = (1U << palette) | (specular ? 1U << (palette + 1) : 0);
+    /* the halves of the blocks the draw reads, bit 2b a block's even words
+     * and 2b + 1 its odd ones: its palette's base colors, the even words,
+     * and the offset colors of its own palette, the odd words, or where it
+     * is specular those of the next (scene.cpp's placed) */
+    uint32_t next = specular ? palette + 1 : palette;
+    uint32_t halves = (1U << (2 * palette)) | (1U << (2 * next + 1));
     /* the act's land task draws its entries one after another with nothing
      * but its matrices and draws between them (src/collision/world.c's
      * world_land_run and world_land_draw), and no draw writes a color. so
@@ -1399,12 +1422,26 @@ static void palettes_drawn(uint32_t palette, int32_t points, int specular)
 
     _Static_assert(sizeof sa1_live_colors[0] == 4,
                    "the layer's colors aren't words");
-    if (land && palettes_seen == task_runs && (palettes_blocks & blocks) == blocks &&
+    if (land && palettes_seen == task_runs && (palettes_blocks & halves) == halves &&
         palettes_offsets >= offsets) {
         return;
     }
-    if (!words_same(&palettes_words[from], &sa1_live_colors[from],
-                     (specular ? 2 : 1) * PALETTE_WORDS) ||
+    /* only the words the draw reads: one it doesn't that changed reaches
+     * the next draw that reads it, which finds it apart from the last
+     * version given and gives a new one */
+    int same;
+
+    if (!specular) {
+        same = words_same(&palettes_words[from], &sa1_live_colors[from], PALETTE_WORDS);
+    } else {
+        const size_t odd = next * PALETTE_WORDS + 1;
+
+        same = halves_same((const uint32_t *)&palettes_words[from],
+                           (const uint32_t *)&sa1_live_colors[from], PALETTE_WORDS / 2) &&
+               halves_same((const uint32_t *)&palettes_words[odd],
+                           (const uint32_t *)&sa1_live_colors[odd], PALETTE_WORDS / 2);
+    }
+    if (!same ||
         !words_same(&palettes_words[unlit], &sa1_live_colors[unlit],
                      offsets)) {
 #ifdef SA_3DS
@@ -1412,7 +1449,7 @@ static void palettes_drawn(uint32_t palette, int32_t points, int specular)
 #endif
         snap_palettes();
         /* the snapshot now holds every word */
-        blocks = 0x1ffU;
+        halves = 0x3ffffU;
         offsets = SA_CAP_UNLIT_OFFSETS;
     }
     if (land) {
@@ -1421,11 +1458,11 @@ static void palettes_drawn(uint32_t palette, int32_t points, int specular)
             palettes_blocks = 0;
             palettes_offsets = 0;
         }
-        palettes_blocks |= blocks;
+        palettes_blocks |= halves;
         palettes_offsets = offsets > palettes_offsets ? offsets : palettes_offsets;
         /* the ninth block is the unlit offsets' first */
         if (palettes_offsets >= PALETTE_WORDS) {
-            palettes_blocks |= 1U << 8;
+            palettes_blocks |= 3U << 16;
         }
     }
 }
