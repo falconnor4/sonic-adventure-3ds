@@ -22,6 +22,13 @@ struct sa3ds_load {
 extern struct sa3ds_load sa3ds_load;
 /* the system's tick, SYSCLOCK_ARM11 a second */
 uint64_t sa3ds_tick(void);
+/* detailed hot-path timings are opt-in; coarse frame and load clocks stay on */
+extern int sa3ds_profile;
+static inline uint64_t sa3ds_profile_tick(void)
+{
+    return sa3ds_profile ? sa3ds_tick() : 0;
+}
+
 
 #ifdef __cplusplus
 }

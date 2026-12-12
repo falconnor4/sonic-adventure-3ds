@@ -1,0 +1,8 @@
+stage 1
+act 0
+fps 30
+thread 0
+resident 0
+batchsort 1
+shots 30 540
+keys sdmc:/sa3ds/audit.keys

@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <new>
 #include <string>
 #include <vector>
@@ -27,6 +28,7 @@
 #include <3ds.h>
 #include <citro3d.h>
 
+#include "load_stats.h"
 #include "pvr.h"
 #include "runtime.h"
 #include "sa_3ds.h"
@@ -35,8 +37,10 @@
 #include "scene.h"
 #include "sound.h"
 #include "texels.h"
+#include "texture_commands.h"
 
 #include "draw.v.shbin.h"
+#include "lit.v.shbin.h"
 #include "prelude.h"
 
 /* the time the frame takes, which the runner logs (front.c) */
@@ -61,6 +65,7 @@ extern "C" uint64_t sa3ds_ticks_meshes;
 uint64_t sa3ds_ticks_meshes;
 volatile uint64_t sa3ds_ticks_audio;
 extern "C" int sa3ds_drawing_thread;
+extern "C" int sa3ds_has_core2;
 /* the lock the drawing's thread holds, which a storage call from the game's
  * thread takes too (front.c) */
 extern "C" LightLock sa3ds_engine_lock;
@@ -69,7 +74,13 @@ extern "C" LightLock sa3ds_engine_lock;
 extern "C" int game_mode;
 /* settings.txt's "aa 0" draws the top screen without its supersampling, and
  * "fps 30" holds the game at one picture a frame (front.c) */
-extern "C" int sa3ds_antialias, sa3ds_fps;
+extern "C" int sa3ds_antialias, sa3ds_fps, sa3ds_resident, sa3ds_batch_sort, sa3ds_corner_limit;
+uint64_t merged_batches;
+
+/* State binding remains citro3d's; only the fixed array-draw packet is
+ * copied as one block after the first ordinary draw of a framebuffer. */
+extern "C" void C3Di_UpdateContext(void);
+extern "C" int sa3ds_uniforms_unchanged;
 
 namespace {
 
@@ -91,7 +102,27 @@ constexpr int AA_SCALE = 2;
 constexpr uint32_t AA_DISPLAY_FLAGS =
     (DISPLAY_FLAGS & ~GX_TRANSFER_SCALING(3)) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_X);
 /* the corners a picture may send the GPU */
-constexpr uint32_t MOST_CORNERS = 3U << 15;
+/* the corners a frame may place: an Old 3DS's 64 MB takes less room. the
+ * stages' busiest picture held 43269 vertices (Emerald Coast, Azahar) */
+constexpr uint32_t MOST_CORNERS_NEW = 3U << 15;
+constexpr uint32_t MOST_CORNERS_OLD = 1U << 16;
+uint32_t most_corners = MOST_CORNERS_NEW;
+/* the resident area past the frame's corners (pc::Scene::resident): a ring
+ * of a draw's own corners, kept from picture to picture. settings.txt's
+ * "resident 1" turns it on. with it, an Old 3DS's frame places fewer corners
+ * of its own */
+constexpr uint32_t RESIDENT_CORNERS_NEW = 1U << 17;
+/* 65536 of 28 bytes: 98304 left too little linear memory for the textures
+ * Emerald Coast loads as its hotel comes into view */
+constexpr uint32_t RESIDENT_CORNERS_OLD = 1U << 16;
+/* the frame's own corners still carry every blend, sprite and draw the
+ * resident area can't: with resident lighting on, Emerald Coast's busiest
+ * picture held 22194 with its blend list, and 16384 cut Sonic's face and the
+ * palms from the draw list's end */
+constexpr uint32_t MOST_CORNERS_OLD_RESIDENT = 1U << 15;
+uint32_t resident_corners = 0;
+/* the resident area lies in VRAM, which needs no flush of the CPU's cache */
+bool lit_in_vram = false;
 constexpr uint32_t NO_VIEW = UINT32_MAX;
 /* the most materials a draw's list may hold */
 constexpr uint32_t MOST_MATERIALS = 4096;
@@ -128,6 +159,7 @@ struct Corner {
 struct Texture {
     C3D_Tex tex;
     bool live = false;
+    sa3ds_texture_commands commands;
 };
 
 struct Resource {
@@ -158,7 +190,25 @@ struct Backend {
     shaderProgram_s program;
     C3D_AttrInfo attributes;
     C3D_BufInfo buffers;
-    Corner *corners = nullptr; /* MOST_CORNERS of them, in linear memory */
+    /* most_corners of them for the frame, then resident_corners of the
+     * resident area, in linear memory */
+    Corner *corners = nullptr;
+    uint32_t geometry_dropped_batches = 0; /* most recent picture */
+    pc::ResidentHost resident;
+    /* the resident draws' corners, resident_corners of them in linear
+     * memory, their shader, and the palettes' base colors it reads, a row of
+     * 256 for each of the eight */
+    pc::LitCorner *lit = nullptr;
+    DVLB_s *lit_dvlb = nullptr;
+    shaderProgram_s lit_program;
+    C3D_AttrInfo lit_attributes;
+    C3D_BufInfo lit_buffers;
+    int lit_eye = 0, lit_place = 0, lit_light = 0, lit_env = 0, lit_sel = 0;
+    C3D_Tex palette_tex;
+    bool palette_made = false;
+    /* palette_words newer than the texture's texels */
+    bool palette_due = false;
+    uint32_t palette_words[SA_PALETTES * SA_PALETTE_ENTRIES * 2] = {};
     std::vector<Resource> resources;
     /* textures by index - 1, and the indices free for reuse. a texture
      * released goes once the GPU's last picture is drawn */
@@ -320,6 +370,7 @@ bool make_texture(Backend &b, const pc::Image &image, uint32_t &index)
                   static_cast<uint16_t *>(made.tex.data), w, h, columns);
     C3D_TexFlush(&made.tex);
     made.live = true;
+    made.commands = sa3ds_make_texture_commands(made.tex);
     index = keep_texture(b, made);
     return true;
 }
@@ -339,6 +390,7 @@ bool copy_texture(Backend &b, const sa_gpu_texels &head, const uint8_t *texels, 
     C3D_TexFlush(&made.tex);
     sa3ds_texture_step = 2;
     made.live = true;
+    made.commands = sa3ds_make_texture_commands(made.tex);
     index = keep_texture(b, made);
     return true;
 }
@@ -384,31 +436,33 @@ GPU_TEXTURE_WRAP_PARAM wrap(uint32_t sample, uint32_t clamp, uint32_t flip)
 /* the combiner for a batch: the texel times the point's color, the texel
  * alone under a decal, or the point's color alone. an opaque batch counts
  * the texel's alpha as 1, as the PC's shader does */
-void combine(uint32_t flags, bool textured)
+void combine(uint32_t flags, bool textured, bool lit = false)
 {
     C3D_TexEnv *env = C3D_GetTexEnv(0);
+    /* a lit draw's point color is its palette's, the second texture's */
+    const GPU_TEVSRC color = lit ? GPU_TEXTURE1 : GPU_PRIMARY_COLOR;
 
     C3D_TexEnvInit(env);
     if (!textured) {
-        C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR,
-                      GPU_PRIMARY_COLOR);
+        C3D_TexEnvSrc(env, C3D_Both, color, color,
+                      color);
         C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
         return;
     }
     bool decal = (flags & pc::BATCH_DECAL) != 0;
     bool opaque = (flags & pc::BATCH_OPAQUE) != 0;
 
-    C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR,
-                  GPU_PRIMARY_COLOR);
+    C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, color,
+                  color);
     C3D_TexEnvFunc(env, C3D_RGB, decal ? GPU_REPLACE : GPU_MODULATE);
     if (opaque) {
-        C3D_TexEnvSrc(env, C3D_Alpha, decal ? GPU_CONSTANT : GPU_PRIMARY_COLOR,
-                      GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+        C3D_TexEnvSrc(env, C3D_Alpha, decal ? GPU_CONSTANT : color,
+                      color, color);
         C3D_TexEnvColor(env, 0xffffffff);
         C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
     } else {
-        C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, GPU_PRIMARY_COLOR,
-                      GPU_PRIMARY_COLOR);
+        C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, color,
+                      color);
         C3D_TexEnvFunc(env, C3D_Alpha, decal ? GPU_REPLACE : GPU_MODULATE);
     }
 }
@@ -487,15 +541,17 @@ inline bool uv_sendable(Corner *t)
 
 /* the triangles of count corners at out that any corner of keeps from the
  * GPU, each collapsed to safe, which draws nothing */
-void guard(Corner *out, uint32_t count, const float *safe)
+void guard(Corner *out, uint32_t count, const float *safe, bool positions_bounded = false,
+            bool uv_bounded = false)
 {
     for (uint32_t i = 0; i + 2 < count; i += 3) {
         Corner *t = out + i;
-        bool placed = sendable(t[0].at[0], t[0].at[1], t[0].at[2]) &&
-                      sendable(t[1].at[0], t[1].at[1], t[1].at[2]) &&
-                      sendable(t[2].at[0], t[2].at[1], t[2].at[2]);
+        bool placed = positions_bounded ||
+                      (sendable(t[0].at[0], t[0].at[1], t[0].at[2]) &&
+                       sendable(t[1].at[0], t[1].at[1], t[1].at[2]) &&
+                       sendable(t[2].at[0], t[2].at[1], t[2].at[2]));
 
-        if (placed && uv_sendable(t)) {
+        if (placed && (uv_bounded || uv_sendable(t))) {
             continue;
         }
         if (placed) {
@@ -510,6 +566,217 @@ void guard(Corner *out, uint32_t count, const float *safe)
         }
         unsent_triangles++;
     }
+}
+
+/* pc::Scene's upload of a draw's own corners into the resident area. a
+ * triangle the GPU can't take refuses the whole draw, which then goes as
+ * placed corners */
+bool resident_upload(void *context, uint32_t slot, const pc::LitCorner *corners, uint32_t count)
+{
+    pc::LitCorner *out = static_cast<pc::LitCorner *>(context) + slot;
+
+    if (slot + count > resident_corners || count % 3 != 0) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        const pc::LitCorner &c = corners[i];
+
+        /* the PICA200's 24-bit floats take a point this side of 2^24,
+         * and a texture coordinate inside UV_SPAN */
+        if (!sendable(c.at[0], c.at[1], c.at[2]) ||
+            !(fabsf(c.uv[0]) < UV_FAR && fabsf(c.uv[1]) < UV_FAR)) {
+            return false;
+        }
+    }
+    memcpy(out, corners, count * sizeof *out);
+    if (!lit_in_vram) {
+        GSPGPU_FlushDataCache(out, count * sizeof *out);
+    }
+    return true;
+}
+
+/* place's rows for a resident draw: the picture's world rows times its own
+ * matrix, its point less the camera's in the CPU's full floats, as place
+ * subtracts it from a world corner. then its light, l in the draw's own space
+ * and the palette's row. they go straight into the command buffer, the four
+ * rows and the light in one write where the shader keeps them together, as
+ * citro3d's C3D_UpdateUniforms writes a run of dirty uniforms. citro3d's own
+ * copy takes the same values, left clean: a later upload sends what the GPU
+ * holds, and no draw of a resident run scans the uniforms for dirty ones
+ * (github.com/devkitPro/citro3d/blob/v1.7.1/source/uniforms.c) */
+/* the 28 floats send_resident_uniforms writes, in its order: the rows (16),
+ * the light (4) and the env map's rows (8). false where one isn't sendable's,
+ * finite and short of 2^24: the shader multiplies a corner by the rows, as it
+ * does a world corner by world_place's, which hold to the same bound */
+bool resident_rows(const Backend &b, const float *w, const float *l, float *out)
+{
+    /* in floats: the PICA200 takes the rows in 24 bits, and the draw's point
+     * goes less the camera's before any product, so a far point keeps its
+     * place. the VFP's doubles took 1% of an Old 3DS frame here */
+    const float t[3] = {w[3] - b.camera[0], w[7] - b.camera[1], w[11] - b.camera[2]};
+
+    for (int i = 0; i < 4; i++) {
+        const float *p = &b.world_place[i * 4];
+
+        out[i * 4] = p[0] * w[0] + p[1] * w[4] + p[2] * w[8];
+        out[i * 4 + 1] = p[0] * w[1] + p[1] * w[5] + p[2] * w[9];
+        out[i * 4 + 2] = p[0] * w[2] + p[1] * w[6] + p[2] * w[10];
+        out[i * 4 + 3] = p[0] * t[0] + p[1] * t[1] + p[2] * t[2] + p[3];
+    }
+    /* the normals come times LIT_NORMAL_SCALE, so the light goes divided by
+     * it. the palette's row's middle, of the texture's 8. the PICA200's t
+     * runs up from the texture's last row in memory, where palette_texture
+     * writes palette 7 */
+    out[16] = l[0] / pc::LIT_NORMAL_SCALE;
+    out[17] = l[1] / pc::LIT_NORMAL_SCALE;
+    out[18] = l[2] / pc::LIT_NORMAL_SCALE;
+    out[19] = (7.5F - l[3]) * 0.125F;
+    /* the env map's rows: the view's first two rows times the draw's turn,
+     * which Scene::placed applies to a normal in two steps */
+    const float *v = b.scene.world_to_view();
+
+    for (int r = 0; r < 2; r++) {
+        for (int k = 0; k < 3; k++) {
+            out[20 + r * 4 + k] =
+                (v[r * 4] * w[k] + v[r * 4 + 1] * w[4 + k] + v[r * 4 + 2] * w[8 + k]) /
+                pc::LIT_NORMAL_SCALE;
+        }
+        out[20 + r * 4 + 3] = 0.0F;
+    }
+    for (int i = 0; i < 28; i += 4) {
+        if (!sendable(out[i], out[i + 1], out[i + 2]) || !sendable(out[i + 3], 0.0F, 0.0F)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* place's rows for a resident draw, as resident_rows made them: the
+ * picture's world rows times its own matrix, its point less the camera's in
+ * the CPU's full floats, as place subtracts it from a world corner. then its
+ * light, l in the draw's own space and the palette's row. they go straight
+ * into the command buffer, the four rows and the light in one write where the
+ * shader keeps them together, as citro3d's C3D_UpdateUniforms writes a run of
+ * dirty uniforms. citro3d's own copy takes the same values, left clean: a
+ * later upload sends what the GPU holds, and no draw of a resident run scans
+ * the uniforms for dirty ones
+ * (github.com/devkitPro/citro3d/blob/v1.7.1/source/uniforms.c) */
+void send_resident_uniforms(const Backend &b, const float *made)
+{
+    C3D_FVec *rows = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_place];
+    C3D_FVec *light = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_light];
+    C3D_FVec *env = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_env];
+
+    for (int i = 0; i < 4; i++) {
+        rows[i].x = made[i * 4];
+        rows[i].y = made[i * 4 + 1];
+        rows[i].z = made[i * 4 + 2];
+        rows[i].w = made[i * 4 + 3];
+    }
+    light->x = made[16];
+    light->y = made[17];
+    light->z = made[18];
+    light->w = made[19];
+    for (int r = 0; r < 2; r++) {
+        env[r].x = made[20 + r * 4];
+        env[r].y = made[21 + r * 4];
+        env[r].z = made[22 + r * 4];
+        env[r].w = made[23 + r * 4];
+    }
+    if (b.lit_light == b.lit_place + 4 && b.lit_env == b.lit_place + 5) {
+        GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_place);
+        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(rows), 28);
+    } else {
+        GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_place);
+        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(rows), 16);
+        GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_light);
+        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(light), 4);
+        GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_env);
+        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(env), 8);
+    }
+}
+
+/* which uv a resident batch's corners take, the mesh's or the env map's, as
+ * the lit shader's sel picks it, written as send_resident_uniforms writes */
+void send_resident_sel(const Backend &b, bool env)
+{
+    C3D_FVec *sel = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_sel];
+
+    sel->x = env ? 0.0F : 1.0F;
+    sel->y = env ? 1.0F : 0.0F;
+    sel->z = 0.0F;
+    sel->w = 0.0F;
+    GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_sel);
+    GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(sel), 4);
+}
+
+/* the palettes' base colors as the palette texture's texels: entry e of
+ * palette p at texel (e, p) of 256 by 8, in the PICA200's tiles of 8 by 8,
+ * each a Morton order, as RGBA8 words. a color is pc::rgba's, ARGB taken to
+ * the texel's R, G, B, A */
+/* memcmp's equality for word arrays, a block of 64 words at a time: newlib's
+ * memcmp took 2% of an Old 3DS route on 24 KB of palettes a picture */
+bool words_equal(const uint32_t *a, const uint32_t *b, size_t words)
+{
+    size_t i = 0;
+
+    for (; i + 64 <= words; i += 64) {
+        uint32_t differ = 0;
+
+        for (size_t k = 0; k < 64; k++) {
+            differ |= a[i + k] ^ b[i + k];
+        }
+        if (differ != 0) {
+            return false;
+        }
+    }
+    for (; i < words; i++) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void palette_texture(Backend &b, const uint32_t *words)
+{
+    if (!b.palette_made) {
+        if (!C3D_TexInit(&b.palette_tex, 256, 8, GPU_RGBA8)) {
+            return;
+        }
+        C3D_TexSetFilter(&b.palette_tex, GPU_NEAREST, GPU_NEAREST);
+        C3D_TexSetWrap(&b.palette_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        b.palette_made = true;
+    } else if (words_equal(b.palette_words, words, sizeof b.palette_words / 4)) {
+        return;
+    }
+    memcpy(b.palette_words, words, sizeof b.palette_words);
+    b.palette_due = true;
+}
+
+/* the palette texture's texels from palette_texture's words, once
+ * C3D_FrameBegin has waited for the GPU: the last picture may sample them
+ * until then */
+void write_palette_texture(Backend &b)
+{
+    if (!b.palette_due) {
+        return;
+    }
+    b.palette_due = false;
+    const uint32_t *words = b.palette_words;
+    uint32_t *texels = static_cast<uint32_t *>(b.palette_tex.data);
+
+    for (uint32_t p = 0; p < SA_PALETTES; p++) {
+        for (uint32_t e = 0; e < SA_PALETTE_ENTRIES; e++) {
+            uint32_t argb = words[p * SA_PALETTE_ENTRIES * 2 + e * 2];
+            uint32_t x = e & 7, y = p & 7;
+            uint32_t morton = (x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2 |
+                              (x & 4) << 2 | (y & 4) << 3;
+
+            texels[(e >> 3) * 64 + morton] = (argb & 0x00ffffffU) << 8 | argb >> 24;
+        }
+    }
+    GSPGPU_FlushDataCache(texels, 256 * 8 * 4);
 }
 
 inline void place(const pc::Vertex &v, bool screen, const float *view,
@@ -668,12 +935,48 @@ inline void place_bottom(const pc::Vertex &v, bool right, bool lower, Corner &ou
  * most, and drops the batches past it, which shows as a frame's missing
  * geometry and not a stop */
 constexpr uint32_t CMDBUF_BYTES = C3D_DEFAULT_CMDBUF_SIZE * 12;
+/* an Old 3DS's: the stages' frames took at most 13% of CMDBUF_BYTES with the
+ * slider down (Azahar), some 800 KB with both eyes, 64% of this */
+constexpr uint32_t CMDBUF_BYTES_OLD = C3D_DEFAULT_CMDBUF_SIZE * 5;
 constexpr float CMDBUF_FULL = 0.95F;
 uint32_t dropped_batches;
 float cmdbuf_peak;
+/* Distinct from the GPU command buffer: the frame's corner buffer can
+ * truncate the scene before any of those draw commands are emitted. */
+std::atomic<uint32_t> geometry_overflow_pictures{0};
+std::atomic<uint32_t> geometry_overflow_batches{0};
 /* the batches' draws and their state's changes since the log last read them:
  * draws, textures bound, combiners, blends, depths */
 uint64_t batch_counts[5];
+
+/* The same register writes as citro3d's C3D_DrawArrays, in the same order
+ * (devkitPro/citro3d, source/drawArrays.c).
+ * The first draw goes through that public function and checks its actual
+ * packet before enabling this path. No framebuffer changes within
+ * draw_batches, so its DrawUsed flag stays set by that first draw.
+ * State and uniform updates still run before every subsequent packet. */
+void draw_triangles(uint32_t *packet, bool &ready, uint32_t first, uint32_t count,
+                    bool uniforms_changed)
+{
+    packet[6] = count;
+    packet[8] = first;
+    if (!ready) {
+        C3D_DrawArrays(GPU_TRIANGLES, (int)first, (int)count);
+        ready = gpuCmdBufOffset >= 22 &&
+                memcmp(gpuCmdBuf + gpuCmdBufOffset - 22, packet, 22 * sizeof(uint32_t)) == 0;
+        static bool reported = false;
+        if (!reported) {
+            fprintf(stderr, "engine: triangle draw packet %s\n",
+                    ready ? "matched, bulk submission enabled" : "differs, using citro3d");
+            reported = true;
+        }
+        return;
+    }
+    sa3ds_uniforms_unchanged = !uniforms_changed;
+    C3Di_UpdateContext();
+    sa3ds_uniforms_unchanged = 0;
+    GPUCMD_AddRawCommands(packet, 22);
+}
 
 /* a single-sided face that turns away goes, as the PC's raster drops it: its
  * front winds counter-clockwise on the screen, y up. place's turn of the
@@ -687,13 +990,50 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
      * of citro3d's calls marks state the next draw sends the GPU again */
     float shown = NAN;
     int placed_world = -1;
+    /* the resident draw in hand: its rows, and whether the GPU can take them */
+    bool resident_bad = false;
+    float resident_made[28];
     uint32_t bound = UINT32_MAX, sampled = UINT32_MAX, combined = UINT32_MAX;
     uint32_t blended = UINT32_MAX, tested = UINT32_MAX;
+    bool packet_ready = false;
+    uint32_t packet[] = {
+        GPU_TRIANGLES, GPUCMD_HEADER(0, 2, GPUREG_PRIMITIVE_CONFIG),
+        1, GPUCMD_HEADER(0, 15, GPUREG_RESTART_PRIMITIVE),
+        0x80000000, GPUCMD_HEADER(0, 15, GPUREG_INDEXBUFFER_CONFIG),
+        0, GPUCMD_HEADER(0, 15, GPUREG_NUMVERTICES),
+        0, GPUCMD_HEADER(0, 15, GPUREG_VERTEX_OFFSET),
+        1, GPUCMD_HEADER(0, 1, GPUREG_GEOSTAGE_CONFIG2),
+        0, GPUCMD_HEADER(0, 1, GPUREG_START_DRAW_FUNC0),
+        1, GPUCMD_HEADER(0, 15, GPUREG_DRAWARRAYS),
+        1, GPUCMD_HEADER(0, 1, GPUREG_START_DRAW_FUNC0),
+        0, GPUCMD_HEADER(0, 1, GPUREG_GEOSTAGE_CONFIG2),
+        1, GPUCMD_HEADER(0, 15, GPUREG_VTX_FUNC)
+    };
     int culled = 0;
+    bool lit_bound = false; /* the lit shader's program and buffers are bound */
+    int env_sent = -1; /* the sel last sent: 0 the mesh's uv, 1 the env map's */
 
     for (const Placed &p : placed) {
         const pc::Batch &batch = *p.batch;
         const pc::State &s = batch.state;
+        bool lit = (s.flags & pc::BATCH_RESIDENT) != 0;
+
+        if (lit != lit_bound) {
+            /* each program keeps its own uniforms' places: the next batch
+             * sets them all again */
+            C3D_BindProgram(lit ? &b.lit_program : &b.program);
+            C3D_SetAttrInfo(lit ? &b.lit_attributes : &b.attributes);
+            C3D_SetBufInfo(lit ? &b.lit_buffers : &b.buffers);
+            if (lit && b.palette_made) {
+                C3D_TexBind(1, &b.palette_tex);
+            }
+            lit_bound = lit;
+            env_sent = -1;
+            placed_world = -1;
+            shown = NAN;
+            combined = UINT32_MAX;
+            packet_ready = false;
+        }
         float shift = s.flags & pc::BATCH_SCREEN ? 0.0F : separation;
         int world = (s.flags & pc::BATCH_SCREEN) ? 0 : 1;
 
@@ -701,14 +1041,34 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             continue;
         }
 
-        if (world != placed_world) {
+        bool uniforms_changed = false;
+        bool resident_due = false;
+        if (s.flags & pc::BATCH_RESIDENT) {
+            /* each resident draw's own rows; the next batch sets its own. a
+             * draw whose rows the GPU can't take goes undrawn, as guard
+             * collapses a placed triangle it can't take */
+            if (placed_world != 2 + (int)s.reserved) {
+                resident_due = true;
+                placed_world = 2 + (int)s.reserved;
+                resident_bad = !resident_rows(b, b.scene.resident_world(s.reserved),
+                                              b.scene.resident_light(s.reserved), resident_made);
+                if (resident_bad) {
+                    unsent_triangles += p.count / 3;
+                }
+            }
+            if (resident_bad) {
+                continue;
+            }
+        } else if (world != placed_world) {
             set_place(b, world != 0);
             placed_world = world;
+            uniforms_changed = true;
         }
         if (shift != shown) {
-            C3D_FVUnifSet(GPU_VERTEX_SHADER, b.eye_uniform, shift, STEREO_CONVERGENCE,
-                          0.0F, 0.0F);
+            C3D_FVUnifSet(GPU_VERTEX_SHADER, lit ? b.lit_eye : b.eye_uniform, shift,
+                          STEREO_CONVERGENCE, 0.0F, 0.0F);
             shown = shift;
+            uniforms_changed = true;
         }
         bool textured = s.texture != 0 && s.texture <= b.textures.size() &&
                         b.textures[s.texture - 1].live;
@@ -728,11 +1088,12 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             bound = s.texture;
             sampled = s.sample;
         }
-        uint32_t combine_key = (s.flags & (pc::BATCH_DECAL | pc::BATCH_OPAQUE)) | (textured ? 1U << 31 : 0);
+        uint32_t combine_key = (s.flags & (pc::BATCH_DECAL | pc::BATCH_OPAQUE)) |
+                               (textured ? 1U << 31 : 0) | (lit ? 1U << 30 : 0);
 
         if (combine_key != combined) {
             batch_counts[2]++;
-            combine(s.flags, textured);
+            combine(s.flags, textured, lit);
             combined = combine_key;
         }
         uint32_t blend_key = s.blend ? 0x10000U | s.src << 8 | s.dst : 0;
@@ -770,8 +1131,33 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             dropped_batches += (uint32_t)(&placed.back() - &p) + 1;
             return;
         }
-        C3D_DrawArrays(GPU_TRIANGLES, (int)p.first, (int)p.count);
+        /* The descriptor is borrowed only while this draw updates context;
+         * no pointer into the texture vector survives a resource change. */
+        if (textured) {
+            Texture &texture = b.textures[s.texture - 1];
+
+            texture.commands.words[3] = texture.tex.param;
+            sa3ds_bound_texture = &texture.tex;
+            sa3ds_bound_texture_commands = &texture.commands;
+        }
+        if (resident_due) {
+            send_resident_uniforms(b, resident_made);
+            resident_due = false;
+        }
+        if (lit && env_sent != ((s.flags & pc::BATCH_ENV) != 0)) {
+            env_sent = (s.flags & pc::BATCH_ENV) != 0;
+            send_resident_sel(b, env_sent != 0);
+        }
+        draw_triangles(packet, packet_ready, p.first, p.count, uniforms_changed);
+        sa3ds_bound_texture = nullptr;
+        sa3ds_bound_texture_commands = nullptr;
         batch_counts[0]++;
+    }
+    /* the next caller draws placed corners under the plain shader */
+    if (lit_bound) {
+        C3D_BindProgram(&b.program);
+        C3D_SetAttrInfo(&b.attributes);
+        C3D_SetBufInfo(&b.buffers);
     }
 }
 
@@ -785,7 +1171,7 @@ uint32_t backdrop(Backend &b, uint32_t at)
 {
     static const int order[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
 
-    if (at + 6 > MOST_CORNERS) {
+    if (at + 6 > most_corners) {
         return at;
     }
     for (int k = 0; k < 6; k++) {
@@ -834,13 +1220,14 @@ void render(Backend &b)
 
     b.scene.uniform(u);
     world_place(b, u.view);
-    uint64_t begin_at = svcGetSystemTick();
+    uint64_t begin_at = sa3ds_profile_tick();
     /* no wait for a vblank: the runner paces the game's frames itself */
     sa3ds_draw_step = 2;
     C3D_FrameBegin(0);
+    write_palette_texture(b);
     sa3ds_draw_step = 3;
-    sa3ds_ticks_begin += svcGetSystemTick() - begin_at;
-    uint64_t part_at = svcGetSystemTick();
+    sa3ds_ticks_begin += sa3ds_profile_tick() - begin_at;
+    uint64_t part_at = sa3ds_profile_tick();
     /* the GPU has drawn the last picture, so what it read may go */
     for (uint32_t index : b.dying_textures) {
         C3D_TexDelete(&b.textures[index - 1].tex);
@@ -861,10 +1248,72 @@ void render(Backend &b)
     if (b.world_bad) {
         unsent_views++;
     }
+    /* A proved world corner is short of 7 * 2^20 (scene.cpp). Subtracting
+     * a camera within +/-2^23 stays short of 15 * 2^20, inside the 2^24
+     * that sendable takes. */
+    bool bounded_camera = fabsf(b.camera[0]) <= 0x1p23F &&
+                          fabsf(b.camera[1]) <= 0x1p23F &&
+                          fabsf(b.camera[2]) <= 0x1p23F;
+    /* the batches in the order they go. a run of opaque world batches goes
+     * grouped by state, its texture first, keeping the draws' order among
+     * equals: depth decides what an opaque world triangle covers, whatever
+     * the order, and grouped batches' corners lie together, so those of one
+     * state go as one draw. the screen's, the blends and resident batches
+     * stay where they stand, and end a run. settings.txt's "batchsort 1"
+     * turns it on; by default the batches keep the scene's order */
+    static std::vector<const pc::Batch *> order;
+    size_t run = 0;
+    /* only batches that write depth, where depth decides what covers: one
+     * that writes none, a decal and an offset surface lean on the draws'
+     * order, and keep it */
+    auto sortable = [](const pc::Batch &batch) {
+        return (batch.state.flags & (pc::BATCH_SCREEN | pc::BATCH_DECAL | pc::BATCH_OFFSET)) == 0 &&
+               (batch.state.flags & pc::BATCH_OPAQUE) != 0 && !batch.state.blend &&
+               batch.state.depth_write;
+    };
+    auto end_run = [&]() {
+        std::stable_sort(order.begin() + run, order.end(),
+                         [](const pc::Batch *x, const pc::Batch *y) {
+                             /* the resident draws together, under one shader */
+                             uint32_t rx = x->state.flags & pc::BATCH_RESIDENT;
+                             uint32_t ry = y->state.flags & pc::BATCH_RESIDENT;
+
+                             if (rx != ry) {
+                                 return rx > ry;
+                             }
+                             if (x->state.texture != y->state.texture) {
+                                 return x->state.texture < y->state.texture;
+                             }
+                             return memcmp(&x->state, &y->state, sizeof x->state) < 0;
+                         });
+        run = order.size();
+    };
+
+    order.clear();
     for (const pc::Batch &batch : batches) {
+        if (!sa3ds_batch_sort || !sortable(batch)) {
+            end_run();
+        }
+        order.push_back(&batch);
+        if (!sa3ds_batch_sort || !sortable(batch)) {
+            run = order.size();
+        }
+    }
+    end_run();
+    b.geometry_dropped_batches = 0;
+    for (auto at = order.cbegin(); at != order.cend(); ++at) {
+        const pc::Batch &batch = **at;
         bool screen = (batch.state.flags & pc::BATCH_SCREEN) != 0;
 
-        if (sent + batch.count > MOST_CORNERS) {
+        if (batch.state.flags & pc::BATCH_RESIDENT) {
+            top.push_back(Placed{&batch, batch.first, batch.count / 3 * 3});
+            continue;
+        }
+        if (sent + batch.count > most_corners) {
+            /* The entire suffix is skipped, including any resident or HUD batches. */
+            b.geometry_dropped_batches = static_cast<uint32_t>(order.cend() - at);
+            geometry_overflow_batches.fetch_add(b.geometry_dropped_batches, std::memory_order_relaxed);
+            geometry_overflow_pictures.fetch_add(1, std::memory_order_relaxed);
             break;
         }
         if (screen && play && (batch.state.flags & pc::BATCH_SPRITE_2D)) {
@@ -882,23 +1331,58 @@ void render(Backend &b)
             guard(&b.corners[sent], batch.count / 3 * 3, screen_safe);
             under.push_back(Placed{&batch, sent, batch.count / 3 * 3});
         } else {
-            for (uint32_t i = 0; i < batch.count; i++) {
-                place(vertices[batch.first + i], screen, u.view, b.lens, b.camera,
-                      b.corners[sent + i]);
+            if (screen) {
+                for (uint32_t i = 0; i < batch.count; i++) {
+                    place(vertices[batch.first + i], true, u.view, b.lens, b.camera,
+                          b.corners[sent + i]);
+                }
+            } else {
+                /* place's world corner, the camera in registers: a store
+                 * through out might otherwise name it */
+                const float cx = b.camera[0], cy = b.camera[1], cz = b.camera[2];
+                const pc::Vertex *__restrict from = &vertices[batch.first];
+                Corner *__restrict to = &b.corners[sent];
+
+                for (uint32_t i = 0; i < batch.count; i++) {
+                    to[i].at[0] = from[i].at[0] - cx;
+                    to[i].at[1] = from[i].at[1] - cy;
+                    to[i].at[2] = from[i].at[2] - cz;
+                    to[i].at[3] = 1.0F;
+                    to[i].uv[0] = from[i].uv[0];
+                    to[i].uv[1] = from[i].uv[1];
+                    to[i].color = from[i].base;
+                }
             }
-            guard(&b.corners[sent], batch.count, screen ? screen_safe : b.ahead);
-            top.push_back(Placed{&batch, sent, batch.count / 3 * 3});
+            bool positions_bounded = !screen && bounded_camera &&
+                                     (batch.state.flags & pc::BATCH_BOUNDED_WORLD);
+            bool uv_bounded = (batch.state.flags & pc::BATCH_BOUNDED_UV) != 0;
+
+            if (!positions_bounded || !uv_bounded) {
+                guard(&b.corners[sent], batch.count, screen ? screen_safe : b.ahead,
+                      positions_bounded, uv_bounded);
+            }
+            /* a batch of the last one's state whose corners follow its own
+             * joins its draw */
+            if (!top.empty() && top.back().first + top.back().count == sent &&
+                batch.count % 3 == 0 && !screen &&
+                !(top.back().batch->state.flags & (pc::BATCH_RESIDENT | pc::BATCH_SCREEN)) &&
+                memcmp(&top.back().batch->state, &batch.state, sizeof batch.state) == 0) {
+                top.back().count += batch.count;
+                merged_batches++;
+            } else {
+                top.push_back(Placed{&batch, sent, batch.count / 3 * 3});
+            }
         }
         sent += batch.count;
     }
     uint32_t drop = sent;
 
     sent = backdrop(b, sent);
-    sa3ds_ticks_parts[1] += svcGetSystemTick() - part_at;
-    part_at = svcGetSystemTick();
+    sa3ds_ticks_parts[1] += sa3ds_profile_tick() - part_at;
+    part_at = sa3ds_profile_tick();
     GSPGPU_FlushDataCache(b.corners, sent * sizeof(Corner));
-    sa3ds_ticks_parts[2] += svcGetSystemTick() - part_at;
-    part_at = svcGetSystemTick();
+    sa3ds_ticks_parts[2] += sa3ds_profile_tick() - part_at;
+    part_at = sa3ds_profile_tick();
 
     /* the 3D slider: at 0 the left eye's picture alone, which the screen
      * shows to both */
@@ -932,15 +1416,15 @@ void render(Backend &b)
     draw_batches(b, under, 0.0F, false);
     sa3ds_draw_step = 6;
     cmdbuf_peak = std::max(cmdbuf_peak, C3D_GetCmdBufUsage());
-    sa3ds_ticks_parts[3] += svcGetSystemTick() - part_at;
-    part_at = svcGetSystemTick();
+    sa3ds_ticks_parts[3] += sa3ds_profile_tick() - part_at;
+    part_at = sa3ds_profile_tick();
     sent_by = &b;
     sent_corners = sent;
     memcpy(sent_place, b.world_place, sizeof sent_place);
     memcpy(sent_camera, b.camera, sizeof sent_camera);
     sent_slider = slider;
     C3D_FrameEnd(0);
-    sa3ds_ticks_parts[4] += svcGetSystemTick() - part_at;
+    sa3ds_ticks_parts[4] += sa3ds_profile_tick() - part_at;
     sa3ds_draw_step = 7;
 }
 
@@ -967,7 +1451,12 @@ sa_result sa::backend_create(sa_engine &engine)
     /* most of a picture's points stand as the last picture's did, the
      * stage's own above all: the scene gives those its corners again */
     b->scene.reuse(true);
-    if (!C3D_Init(CMDBUF_BYTES)) {
+    most_corners = sa3ds_has_core2 ? MOST_CORNERS_NEW : MOST_CORNERS_OLD;
+    if (sa3ds_resident) {
+        resident_corners = sa3ds_has_core2 ? RESIDENT_CORNERS_NEW : RESIDENT_CORNERS_OLD;
+        most_corners = sa3ds_has_core2 ? MOST_CORNERS_NEW : MOST_CORNERS_OLD_RESIDENT;
+    }
+    if (!C3D_Init(sa3ds_has_core2 ? CMDBUF_BYTES : CMDBUF_BYTES_OLD)) {
         return SA_ERR_UNSUPPORTED;
     }
     b->gpu = true;
@@ -1013,9 +1502,50 @@ sa_result sa::backend_create(sa_engine &engine)
     AttrInfo_AddLoader(&b->attributes, 0, GPU_FLOAT, 4);
     AttrInfo_AddLoader(&b->attributes, 1, GPU_FLOAT, 2);
     AttrInfo_AddLoader(&b->attributes, 2, GPU_UNSIGNED_BYTE, 4);
-    b->corners = static_cast<Corner *>(linearAlloc(MOST_CORNERS * sizeof(Corner)));
+    /* settings.txt's "corners N", a test's: fewer frame corners, as the
+     * geometry-overflow check's positive control asks */
+    if (sa3ds_corner_limit > 0 && (uint32_t)sa3ds_corner_limit < most_corners) {
+        most_corners = (uint32_t)sa3ds_corner_limit;
+    }
+    b->corners = static_cast<Corner *>(linearAlloc(most_corners * sizeof(Corner)));
     if (b->corners == nullptr) {
         return SA_ERR_FULL;
+    }
+    if (resident_corners != 0) {
+        /* in VRAM where it has room: the GPU reads a vertex buffer there as
+         * well, and the textures, which an Old 3DS's linear memory runs short
+         * of (Mystic Ruins), keep its 1.8 MB. the CPU writes VRAM uncached */
+        b->lit = static_cast<pc::LitCorner *>(vramAlloc(resident_corners * sizeof(pc::LitCorner)));
+        lit_in_vram = b->lit != nullptr;
+        if (!lit_in_vram) {
+            b->lit = static_cast<pc::LitCorner *>(linearAlloc(resident_corners * sizeof(pc::LitCorner)));
+        }
+        b->lit_dvlb = DVLB_ParseFile((u32 *)lit_v_shbin, lit_v_shbin_size);
+        if (b->lit == nullptr || b->lit_dvlb == nullptr) {
+            resident_corners = 0;
+        }
+    }
+    if (resident_corners != 0) {
+        shaderProgramInit(&b->lit_program);
+        shaderProgramSetVsh(&b->lit_program, &b->lit_dvlb->DVLE[0]);
+        b->lit_eye = shaderInstanceGetUniformLocation(b->lit_program.vertexShader, "eye");
+        b->lit_place = shaderInstanceGetUniformLocation(b->lit_program.vertexShader, "place");
+        b->lit_light = shaderInstanceGetUniformLocation(b->lit_program.vertexShader, "light");
+        b->lit_env = shaderInstanceGetUniformLocation(b->lit_program.vertexShader, "envrow");
+        b->lit_sel = shaderInstanceGetUniformLocation(b->lit_program.vertexShader, "sel");
+        AttrInfo_Init(&b->lit_attributes);
+        AttrInfo_AddLoader(&b->lit_attributes, 0, GPU_FLOAT, 3);
+        AttrInfo_AddLoader(&b->lit_attributes, 1, GPU_FLOAT, 2);
+        AttrInfo_AddLoader(&b->lit_attributes, 2, GPU_SHORT, 3);
+        BufInfo_Init(&b->lit_buffers);
+        BufInfo_Add(&b->lit_buffers, b->lit, sizeof(pc::LitCorner), 3, 0x210);
+        b->resident.context = b->lit;
+        b->resident.size = resident_corners;
+        b->resident.upload = resident_upload;
+        b->scene.resident(&b->resident);
+        fprintf(stderr, "engine: %lu resident corners in %s, %lu a frame\n",
+                (unsigned long)resident_corners, lit_in_vram ? "VRAM" : "linear memory",
+                (unsigned long)most_corners);
     }
     BufInfo_Init(&b->buffers);
     BufInfo_Add(&b->buffers, b->corners, sizeof(Corner), 3, 0x210);
@@ -1279,7 +1809,51 @@ void sa3ds_batch_counts(uint64_t out[5])
 }
 
 /* the scene's points placed anew and taken again since the last call */
+/* the most a picture's arena held, for SA_3DS_ARENA (main.c reports it) */
+extern "C" uint32_t sa3ds_arena_most;
+uint32_t sa3ds_arena_most;
 uint64_t reuse_worked, reuse_reused;
+uint64_t resident_drawn, resident_uploaded, resident_refused;
+
+/* only screenshot diagnostics call this: never wait for a drawing thread,
+ * or read its scene while it is still building a picture */
+int sa_3ds_snapshot(sa_engine *engine, sa_3ds_snapshot_info *out)
+{
+    if (engine == nullptr || out == nullptr ||
+        LightLock_TryLock(&sa3ds_engine_lock) != 0) {
+        return 0;
+    }
+    Backend &b = backend(*engine);
+
+    if (b.picture != nullptr || b.pictures == 0) {
+        LightLock_Unlock(&sa3ds_engine_lock);
+        return 0;
+    }
+    const sa_picture &picture = b.scene.picture();
+    out->tick = picture.tick;
+    out->step = picture.step;
+    out->pictures = b.pictures;
+    out->vertices = static_cast<uint32_t>(b.scene.vertices().size());
+    out->batches = static_cast<uint32_t>(b.scene.batches().size());
+    out->geometry_dropped_batches = b.geometry_dropped_batches;
+    memcpy(out->view, b.scene.world_to_view(), sizeof out->view);
+    memcpy(out->project, picture.view.focal, 2 * sizeof(float));
+    memcpy(out->project + 2, picture.view.center, 2 * sizeof(float));
+    uint32_t hash = 2166136261U;
+
+    for (const pc::Vertex &v : b.scene.vertices()) {
+        uint32_t words[sizeof v / sizeof(uint32_t)];
+        static_assert(sizeof v % sizeof(uint32_t) == 0, "vertex words");
+
+        memcpy(words, &v, sizeof v);
+        for (uint32_t word : words) {
+            hash = (hash ^ word) * 16777619U;
+        }
+    }
+    out->vertices_hash = hash;
+    LightLock_Unlock(&sa3ds_engine_lock);
+    return 1;
+}
 
 uint32_t sa3ds_underruns(void)
 {
@@ -1287,6 +1861,22 @@ uint32_t sa3ds_underruns(void)
 
     audio_underruns_logged = now;
     return since;
+}
+
+extern "C" void sa3ds_resident_sizes(sa_engine *engine, uint32_t out[2])
+{
+    out[0] = out[1] = 0;
+    if (engine != nullptr && *static_cast<Backend **>(engine->backend) != nullptr) {
+        backend(*engine).scene.resident_sizes(out[0], out[1]);
+    }
+}
+
+extern "C" void sa3ds_resident_counts(uint64_t out[3])
+{
+    out[0] = resident_drawn;
+    out[1] = resident_uploaded;
+    out[2] = resident_refused;
+    resident_drawn = resident_uploaded = resident_refused = 0;
 }
 
 void sa3ds_reuse(uint64_t *worked, uint64_t *reused)
@@ -1342,7 +1932,7 @@ void sa3ds_dump_hang(const char *path)
             fwrite(side, 2, 2, out);
         }
     }
-    fwrite(b.corners, sizeof(Corner), std::min(sent_corners, MOST_CORNERS), out);
+    fwrite(b.corners, sizeof(Corner), std::min(sent_corners, most_corners), out);
     fclose(out);
 }
 
@@ -1353,6 +1943,13 @@ void sa3ds_unsent(uint32_t *triangles, uint32_t *views, uint32_t *uv_out, uint32
     *uv_out = uv_unsent;
     *moved = uv_moved;
     unsent_triangles = unsent_views = uv_unsent = uv_moved = 0;
+}
+
+void sa3ds_geometry_overflow(uint32_t *pictures, uint32_t *batches, uint32_t *limit)
+{
+    *pictures = geometry_overflow_pictures.exchange(0, std::memory_order_relaxed);
+    *batches = geometry_overflow_batches.exchange(0, std::memory_order_relaxed);
+    *limit = most_corners;
 }
 
 float sa3ds_cmdbuf_peak(uint32_t *dropped)
@@ -1387,6 +1984,10 @@ constexpr float EFFECTS_FULL = 0.9F;
 constexpr uint64_t EFFECTS_RETRY = 10;
 constexpr uint64_t EFFECTS_LONGEST = 600;
 uint32_t effects_bypasses;
+/* the effects stay off for good: an Old 3DS mixing on the game's core, where
+ * they'd take the game's time. the system core's mixing, which can't keep
+ * up with them, left them off there as well */
+bool effects_held;
 
 void guard_mixing(Backend &b, uint64_t mixing_ticks)
 {
@@ -1410,7 +2011,7 @@ void guard_mixing(Backend &b, uint64_t mixing_ticks)
             fprintf(stderr, "engine: the sound's effects off, its mixing at %d%% of its time\n",
                     (int)(load * 100.0F));
         }
-    } else if (now >= back_at) {
+    } else if (now >= back_at && !effects_held) {
         b.sound.bypass_effects(false);
         tried_at = now;
         retried = true;
@@ -1505,21 +2106,31 @@ void open_sound(Backend &b)
      * all the time, left the drawing a record a second, and Station Square's
      * load never ended. else the game's own core */
     s32 priority = 0x30;
-    bool system_first = sa3ds_drawing_thread != 0;
+    bool system_first = sa3ds_drawing_thread != 0 && sa3ds_has_core2;
+    /* an Old 3DS whose drawing takes the system core mixes on the game's,
+     * above the game's thread */
+    bool game_first = sa3ds_drawing_thread != 0 && !sa3ds_has_core2;
 
     int core = -1;
 
     svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
     b.audio = nullptr;
-    if (system_first && R_SUCCEEDED(APT_SetAppCpuTimeLimit(80)) &&
+    if (game_first) {
+        b.sound.bypass_effects(true);
+        effects_held = true;
+        if ((b.audio = threadCreate(audio_main, &b, 32 * 1024, priority - 1, 0, false)) != nullptr) {
+            core = 0;
+        }
+    }
+    if (b.audio == nullptr && system_first && R_SUCCEEDED(APT_SetAppCpuTimeLimit(80)) &&
         (b.audio = threadCreate(audio_main, &b, 32 * 1024, priority - 1, 1, false)) != nullptr) {
         core = 1;
     }
-    if (b.audio == nullptr &&
+    if (b.audio == nullptr && sa3ds_has_core2 &&
         (b.audio = threadCreate(audio_main, &b, 32 * 1024, priority - 1, 2, false)) != nullptr) {
         core = 2;
     }
-    if (b.audio == nullptr && R_SUCCEEDED(APT_SetAppCpuTimeLimit(30)) &&
+    if (b.audio == nullptr && !game_first && R_SUCCEEDED(APT_SetAppCpuTimeLimit(30)) &&
         (b.audio = threadCreate(audio_main, &b, 32 * 1024, priority - 1, 1, false)) != nullptr) {
         core = 1;
     }
@@ -1738,6 +2349,19 @@ sa_result sa_present_palettes(sa_engine *engine, const sa_palettes *palettes)
         return SA_ERR_INVALID;
     }
     Backend &b = backend(*engine);
+    /* each picture opens with its palettes, the last picture's as a rule:
+     * the same words keep their key and their texture, with no hash or
+     * compare of the texture's rows again, and the scene reads them from
+     * last, which changes only here, as a picture's draws are placed in
+     * their calls */
+    static uint32_t last[sizeof palettes->words / 4];
+    static uint64_t last_key;
+    static bool kept;
+
+    if (kept && words_equal(last, palettes->words, sizeof last / 4)) {
+        b.scene.palettes(last, last_key);
+        return SA_OK;
+    }
     void *copy = b.picture->take(sizeof palettes->words, 4);
 
     if (copy == nullptr) {
@@ -1745,6 +2369,12 @@ sa_result sa_present_palettes(sa_engine *engine, const sa_palettes *palettes)
     }
     memcpy(copy, palettes->words, sizeof palettes->words);
     b.scene.palettes(static_cast<const uint32_t *>(copy));
+    if (resident_corners != 0) {
+        palette_texture(b, palettes->words);
+    }
+    memcpy(last, palettes->words, sizeof last);
+    last_key = b.scene.palettes_key();
+    kept = resident_corners == 0 || b.palette_made;
     return SA_OK;
 }
 
@@ -1881,10 +2511,10 @@ sa_result sa_present_draw(sa_engine *engine, const sa_draw *draws, uint32_t coun
         }
         uint32_t view = take_view(b, d.view);
 
-        uint64_t drawn = svcGetSystemTick();
+        uint64_t drawn = sa3ds_profile_tick();
 
         b.scene.draw(d, mesh, m->materials, textures, *shade, lights, view);
-        sa3ds_ticks_meshes += svcGetSystemTick() - drawn;
+        sa3ds_ticks_meshes += sa3ds_profile_tick() - drawn;
     }
     return SA_OK;
 }
@@ -1944,20 +2574,31 @@ sa_result sa_present_end(sa_engine *engine)
     uint64_t began = svcGetSystemTick();
 
     sa3ds_draw_step = 1;
-    uint64_t ended = svcGetSystemTick();
+    uint64_t ended = sa3ds_profile_tick();
 
     {
         uint64_t worked, reused;
 
         b.scene.reuse_counts(worked, reused);
+        {
+            uint64_t draws, uploaded, refused;
+
+            b.scene.resident_counts(draws, uploaded, refused);
+            resident_drawn += draws;
+            resident_uploaded += uploaded;
+            resident_refused += refused;
+        }
         reuse_worked += worked;
         reuse_reused += reused;
     }
     b.scene.finish();
-    sa3ds_ticks_parts[0] += svcGetSystemTick() - ended;
+    sa3ds_ticks_parts[0] += sa3ds_profile_tick() - ended;
     render(b);
     sa3ds_draw_step = 0;
     sa3ds_ticks_render += svcGetSystemTick() - began;
+    if (b.picture->used() > sa3ds_arena_most) {
+        sa3ds_arena_most = b.picture->used();
+    }
     b.picture = nullptr;
     b.pictures++;
     post(*engine, SA_EVENT_PRESENTED, SA_NULL, 0);

@@ -117,7 +117,7 @@ int main(int argc, char **argv)
     std::map<std::string, std::vector<size_t>> files;
 
     for (size_t i = 0; i < places.size(); i++) {
-        files[places[i].path].push_back(i);
+        files[textures.file_path(places[i])].push_back(i);
     }
     std::vector<const std::pair<const std::string, std::vector<size_t>> *> work;
 

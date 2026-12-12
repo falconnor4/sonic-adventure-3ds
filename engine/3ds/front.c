@@ -24,6 +24,7 @@
 #include "sa_engine.h"
 #include "sa_pc.h"
 #include "sa_3ds.h"
+#include "route.h"
 
 void native_log(const char *format, ...);
 void syBtExit(void) __attribute__((noreturn));
@@ -75,13 +76,28 @@ static volatile int drawing_quit, quit_asked;
  * Square loaded: the sound's mixing, above it on the same core, took nearly
  * all its time. the sound now mixes on the system core beside it) */
 int sa3ds_drawing_thread = -1;
-/* the top screen's 2x1 supersampling (backend.cpp), which settings.txt's
- * "aa 0" turns off */
-int sa3ds_antialias = 1;
+/* Set before the backend starts audio: an Old 3DS has no core 2. */
+int sa3ds_has_core2;
+/* the top screen's 2x1 supersampling (backend.cpp): settings.txt's "aa 0" or
+ * "aa 1" chooses, and by default a New 3DS takes it and an Old 3DS, whose 64
+ * MB holds less, draws at the screen's own size */
+int sa3ds_antialias = -1;
 /* the pictures a second the game may draw in play: 60 splits each of its 30
  * frames into two pictures, its logic still at 30. settings.txt's "fps 30"
  * keeps one picture a frame */
 int sa3ds_fps = 60;
+/* the resident area's draws (backend.cpp): settings.txt's "resident 0" or
+ * "resident 1" chooses, and by default an Old 3DS, whose CPU the vertices'
+ * placing costs most, hands them to the GPU and a New 3DS keeps them */
+int sa3ds_resident = -1;
+/* the backend's grouping of opaque batches by state (backend.cpp), which
+ * settings.txt's "batchsort 1" turns on. it stays off by default: it saved
+ * no time in Old 3DS mode's Emerald Coast route, and two opaque surfaces at
+ * one depth would trade places under it */
+int sa3ds_batch_sort = 0;
+/* settings.txt's "corners N": at most N corners a frame, for tests of the
+ * geometry-overflow counter. 0 keeps the console's own */
+int sa3ds_corner_limit;
 
 /* Azahar's and Citra's own system information, which a console has none of */
 static int emulated(void)
@@ -209,8 +225,21 @@ static void open_drawing(void)
     LightEvent_Init(&due, RESET_ONESHOT);
     LightEvent_Signal(&drawn);
     svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
-    drawing = threadCreate(drawing_main, NULL, 256 * 1024, priority, 2, false);
-    native_log("sa1: drawing on %s", drawing ? "the third core" : "the game's thread");
+    /* the New 3DS's third core, else the system core at the most of its
+     * time an application may take */
+    int core = sa3ds_has_core2 ? 2 : 1;
+
+    if (core == 1 && R_FAILED(APT_SetAppCpuTimeLimit(80))) {
+        drawing = NULL;
+    } else {
+        drawing = threadCreate(drawing_main, NULL, 256 * 1024, priority, core, false);
+    }
+    if (drawing == NULL) {
+        sa3ds_drawing_thread = 0;
+    }
+    native_log("sa1: drawing on %s", !drawing    ? "the game's thread"
+                                     : core == 2 ? "the third core"
+                                                 : "the system core");
 }
 
 /* a vsync: the home menu and the power button get their turn, and the game's
@@ -303,7 +332,7 @@ static void watchdog_main(void *unused)
     (void)unused;
     for (;;) {
         svcSleepThread(500000000LL);
-        if (native_vsyncs != seen) {
+        if (sa3ds_route_paused || native_vsyncs != seen) {
             seen = native_vsyncs;
             stalled = 0;
             continue;
@@ -336,7 +365,10 @@ static void open_watchdog(void)
     s32 priority = 0x30;
 
     svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
-    watchdog = threadCreate(watchdog_main, NULL, 16 * 1024, priority - 2, 2, true);
+    watchdog = NULL;
+    if (sa3ds_has_core2) {
+        watchdog = threadCreate(watchdog_main, NULL, 16 * 1024, priority - 2, 2, true);
+    }
     if (watchdog == NULL) {
         watchdog = threadCreate(watchdog_main, NULL, 16 * 1024, priority - 2, 1, true);
     }
@@ -378,6 +410,11 @@ static int rumble(uint32_t strength, uint32_t ms, uint32_t fade_ms)
     return 0;
 }
 
+static const uint8_t *mesh_snapshot(uint32_t mesh, uint32_t *bytes)
+{
+    return sa_pc_client_mesh_bytes(client, mesh, bytes);
+}
+
 void native_play_open(const char *disc, int recorded)
 {
     sa_engine_desc desc = {.abi = SA_ENGINE_ABI_VERSION,
@@ -392,12 +429,35 @@ void native_play_open(const char *disc, int recorded)
     void *memory = NULL;
     sa_result result = sa_engine_memory(&desc, &bytes);
 
+    bool new_model = false;
+    Result model_result = APT_CheckNew3DS(&new_model);
+
     (void)recorded;
-    /* the drawing's thread is chosen before the engine, whose sound takes the
-     * core the drawing leaves */
-    if (sa3ds_drawing_thread < 0) {
+    /* Choose only cores present on this model, before the backend starts
+     * audio. Do not probe a missing core by trying to create a thread. */
+    sa3ds_has_core2 = R_SUCCEEDED(model_result) && new_model;
+    if (sa3ds_antialias < 0) {
+        sa3ds_antialias = sa3ds_has_core2;
+    }
+    if (sa3ds_resident < 0) {
+        sa3ds_resident = !sa3ds_has_core2;
+    }
+    /* an Old 3DS draws on the system core, at the 80% of its time an
+     * application may take, with the sound on the game's core, in Azahar
+     * too, whose system core runs slower than the game's: there, standing at
+     * Emerald Coast's start, a vsync took 16.9 ms against 21.0 drawing on
+     * the game's thread. settings.txt's "thread 0" draws on the game's
+     * thread. not yet tried on a console */
+    if (!sa3ds_has_core2) {
+        if (sa3ds_drawing_thread < 0) {
+            sa3ds_drawing_thread = 1;
+        }
+    } else if (sa3ds_drawing_thread < 0) {
         sa3ds_drawing_thread = !emulated();
     }
+    native_log("sa3ds: core 2 %s, model query %08lx",
+               sa3ds_has_core2 ? "available" : "unavailable",
+               (unsigned long)model_result);
     if (result == SA_OK) {
         memory = memalign(32, bytes);
     }
@@ -424,6 +484,17 @@ void native_play_open(const char *disc, int recorded)
         open_drawing();
     }
     open_watchdog();
+    /* The 3DS backend renders this picture directly and skips SA_DRAW_OUT;
+     * it has no interpolated world that could need a hidden model. */
+    native_capture_visible_only(1);
+    /* A separate drawing thread may mutate the client during capture.
+     * Borrow the client's snapshots only when this thread owns both capture
+     * and client; else the capture keeps its own. */
+    if (drawing) {
+        native_capture_own_mesh_snapshots();
+    } else {
+        native_capture_mesh_snapshots(mesh_snapshot);
+    }
     native_picture_sink = give_picture;
     native_pace = wait_vsync;
     /* a script of keys gives the pad in place of the buttons */

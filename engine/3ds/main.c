@@ -4,9 +4,10 @@
  * (front.c), and runs the game's own main on a stack of its own.
  *
  * the game reaches its RAM by constant address. on the PC the runner maps the
- * console's 16 MB at 0x0c000000; a .3dsx maps nothing, so the linker script
- * reserves the 16 MB at SA_3DS_RAM, and rambase.py moves the game's addresses
- * there. the disc is the SD card's sa3ds/disc/, its files as on the disc, and
+ * console's 16 MB at 0x0c000000. This target allocates the boot page range
+ * and the live heap/loader range within that window, leaving the unused
+ * original executable range unmapped. rambase.py keeps the game's addresses
+ * in the same logical window. the disc is the SD card's sa3ds/disc/, its files as on the disc, and
  * the card's image is sa3ds/card.bin. the log, sa3ds/game.log, holds what the
  * PC's runner writes to stderr */
 #include <errno.h>
@@ -21,12 +22,19 @@
 
 #include "native.h"
 #include "sa_engine.h"
+#include "sa_3ds.h"
+#include "route.h"
+#include "task_profile.h"
 
 #define ROOT "sdmc:/sa3ds"
 #define LOG_PATH ROOT "/game.log"
 #define DISC_ROOT ROOT "/disc"
 /* the disc a CIA may carry in its RomFS, which the build puts there */
 #define ROMFS_DISC "romfs:/disc"
+/* the US release's English voices and text, as engine/tools/usdisc.py
+ * writes them: the CIA's, else the SD card's */
+#define ROMFS_US "romfs:/us"
+#define US_ROOT ROOT "/us"
 #define CARD_PATH ROOT "/card.bin"
 /* the game's main thread's stack, as the PC's runner gives it 16 MB: the
  * game's frames are the SH-4's, and the engine's run on it too */
@@ -36,6 +44,7 @@
 
 const char *native_disc = DISC_ROOT;
 int native_target_stage = -1, native_target_act;
+int sa3ds_profile, sa3ds_task_profile;
 struct sa_engine *native_engine;
 unsigned long native_vsyncs;
 static void (*vsync_function)(void);
@@ -120,7 +129,7 @@ void port_stop(const char *what, const char *name, uint32_t number)
  * blue, green and red, by columns of 240 from the screen's bottom up, as the
  * screen is turned a quarter: so a BMP's rows, from the bottom, are the
  * framebuffer's rows */
-static void screenshot(void)
+void sa3ds_screenshot(void)
 {
     static const uint8_t head[54] = {
         'B', 'M', 0x36, 0x65, 0x04, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0,
@@ -149,6 +158,31 @@ static void screenshot(void)
         fwrite(row, 1, sizeof row, out);
     }
     fclose(out);
+    sa_3ds_snapshot_info info;
+
+    if (sa_3ds_snapshot(native_engine, &info)) {
+        snprintf(path, sizeof path, ROOT "/shots/%06lu.txt", native_vsyncs);
+        if ((out = fopen(path, "wb")) != NULL) {
+            uint32_t game = native_fpu_host();
+
+            fprintf(out, "vsync %lu\ntick %lu\nstep %lu\npictures %lu\nvertices %lu\n"
+                         "batches %lu\nvertices_hash %08lx\ngeometry_dropped_batches %lu\nview",
+                    native_vsyncs, (unsigned long)info.tick, (unsigned long)info.step,
+                    (unsigned long)info.pictures, (unsigned long)info.vertices,
+                    (unsigned long)info.batches, (unsigned long)info.vertices_hash,
+                    (unsigned long)info.geometry_dropped_batches);
+            for (int i = 0; i < 12; i++) {
+                fprintf(out, " %.9g", (double)info.view[i]);
+            }
+            fprintf(out, "\nproject");
+            for (int i = 0; i < 4; i++) {
+                fprintf(out, " %.9g", (double)info.project[i]);
+            }
+            fprintf(out, "\n");
+            fclose(out);
+            native_fpu_game(game);
+        }
+    }
 }
 
 /* frame.c's waits call it: the front end paces it to the console's 59.94 Hz */
@@ -165,10 +199,45 @@ void native_vsync(void)
         struct mallinfo m = mallinfo();
 
         native_report("at ten seconds");
-        native_log("sa3ds: heap %lu of %lu bytes in use, %lu bytes of linear "
-                   "memory free",
+        native_log("sa3ds: heap %lu of %lu bytes in use, %lu at the most (the heap's "
+                   "reach), %lu bytes of linear memory free of %lu",
                    (unsigned long)m.uordblks, (unsigned long)envGetHeapSize(),
-                   (unsigned long)linearSpaceFree());
+                   (unsigned long)m.arena, (unsigned long)linearSpaceFree(),
+                   (unsigned long)envGetLinearHeapSize());
+        {
+            extern void sa3ds_heapwatch_report(void) __attribute__((weak));
+
+            if (sa3ds_heapwatch_report && native_vsyncs == 1200) {
+                sa3ds_heapwatch_report();
+            }
+            extern uint32_t sa3ds_scene_peaks[5];
+            native_log("sa3ds: a picture's most: %lu vertices, %lu with its blend list, %lu blend "
+                       "triangles, %lu batches, %lu triangles",
+                       (unsigned long)sa3ds_scene_peaks[0], (unsigned long)sa3ds_scene_peaks[1],
+                       (unsigned long)sa3ds_scene_peaks[2], (unsigned long)sa3ds_scene_peaks[3],
+                       (unsigned long)sa3ds_scene_peaks[4]);
+            memset(sa3ds_scene_peaks, 0, sizeof sa3ds_scene_peaks);
+            sa1_names_report();
+            extern void sa3ds_resident_counts(uint64_t out[3]);
+            uint64_t resident[3];
+
+            sa3ds_resident_counts(resident);
+            {
+                extern void sa3ds_resident_sizes(sa_engine *engine, uint32_t out[2]);
+                uint32_t sizes[2];
+
+                sa3ds_resident_sizes(native_engine, sizes);
+                native_log("sa3ds: %lu resident entries, %lu bytes of heap for them",
+                           (unsigned long)sizes[0], (unsigned long)sizes[1]);
+            }
+            native_log("sa3ds: resident draws %.1f a vsync, %llu corners uploaded, %llu draws "
+                       "placed as the area couldn't take them",
+                       resident[0] / 600.0, (unsigned long long)resident[1],
+                       (unsigned long long)resident[2]);
+            extern uint32_t sa3ds_arena_most;
+            native_log("sa3ds: a picture's arena held at most %lu bytes of %lu",
+                       (unsigned long)sa3ds_arena_most, (unsigned long)SA_3DS_ARENA);
+        }
         extern uint64_t sa3ds_ticks_give, sa3ds_ticks_render, sa3ds_ticks_wait,
             sa3ds_ticks_all;
         double ms = 1000.0 / SYSCLOCK_ARM11 / 600.0;
@@ -185,16 +254,23 @@ void native_vsync(void)
                    (sa3ds_ticks_all > spent ? sa3ds_ticks_all - spent : 0) * ms,
                    (sa3ds_ticks_give - sa3ds_ticks_render) * ms,
                    sa3ds_ticks_render * ms, sa3ds_ticks_wait * ms,
-                   sa3ds_drawing_thread ? " (the drawing on the third core)" : "");
-        {
+                   sa3ds_drawing_thread ? " (the drawing on its own core)" : "");
+        if (sa3ds_profile) {
             /* the GPU's submission by part (backend.cpp) */
             extern uint64_t sa3ds_ticks_begin, sa3ds_ticks_parts[5], sa3ds_ticks_meshes;
-            extern uint64_t sa3ds_ticks_capture[4], sa3ds_ticks_model_parts[4];
+            extern uint64_t sa3ds_ticks_capture[4], sa3ds_ticks_model_parts[12];
 
-            native_log("sa3ds: a model's capture: state and matrix %.2f, part %.2f, the draw "
-                       "%.2f, shape %.2f",
-                       sa3ds_ticks_model_parts[0] * ms, sa3ds_ticks_model_parts[1] * ms,
-                       sa3ds_ticks_model_parts[2] * ms, sa3ds_ticks_model_parts[3] * ms);
+            native_log("sa3ds: a model's capture: state and matrix %.2f (state %.2f, palettes "
+                       "%.2f), part %.2f, the draw %.2f, shape %.2f; %.1f models a vsync, %.1f "
+                       "by palette",
+                       sa3ds_ticks_model_parts[0] * ms, sa3ds_ticks_model_parts[4] * ms,
+                       sa3ds_ticks_model_parts[5] * ms, sa3ds_ticks_model_parts[1] * ms,
+                       sa3ds_ticks_model_parts[2] * ms, sa3ds_ticks_model_parts[3] * ms,
+                       sa3ds_ticks_model_parts[6] / 600.0, sa3ds_ticks_model_parts[7] / 600.0);
+            native_log("sa3ds: a model's draw: mesh %.2f, materials %.2f (%.1f a vsync), list and "
+                       "shade %.2f",
+                       sa3ds_ticks_model_parts[8] * ms, sa3ds_ticks_model_parts[9] * ms,
+                       sa3ds_ticks_model_parts[11] / 600.0, sa3ds_ticks_model_parts[10] * ms);
             memset(sa3ds_ticks_model_parts, 0, sizeof sa3ds_ticks_model_parts);
 
             extern uint32_t sa3ds_palette_versions;
@@ -243,6 +319,12 @@ void native_vsync(void)
                        "for their texture's places, %lu with them moved back",
                        (int)(peak * 100.0F), (unsigned long)dropped, (unsigned long)unsent,
                        (unsigned long)views, (unsigned long)uv_out, (unsigned long)moved);
+            uint32_t overflow_pictures, overflow_batches, corner_limit;
+
+            sa3ds_geometry_overflow(&overflow_pictures, &overflow_batches, &corner_limit);
+            native_log("sa3ds: geometry overflow: %lu pictures, %lu batches skipped, "
+                       "%lu corner limit", (unsigned long)overflow_pictures,
+                       (unsigned long)overflow_batches, (unsigned long)corner_limit);
             sa3ds_batch_counts(counts);
             native_log("sa3ds: draws %llu, textures bound %llu, combiners %llu, blends %llu, "
                        "depths %llu",
@@ -278,8 +360,11 @@ void native_vsync(void)
                    (unsigned long)sa_3ds_audio_peak);
         sa_3ds_audio_peak = 0;
     }
+    if (sa3ds_task_profile && native_vsyncs >= sa3ds_task_profile_until) {
+        sa3ds_profile_task_report();
+    }
     if (shot_every && native_vsyncs >= shot_from && native_vsyncs % shot_every == 0) {
-        screenshot();
+        sa3ds_screenshot();
     }
 }
 
@@ -288,16 +373,27 @@ void njSetVSyncFunction(void (*function)(void))
     vsync_function = function;
 }
 
-/* there is no domain to map: the 16 MB __system_allocateHeaps takes at
- * __game_ram are the game's RAM, and the threads' stacks come from the heap. a
- * map the shim asks for must lie in the game's RAM */
-extern char __game_ram[];
+/* The native executable replaces 1ST_READ.BIN's original code and data.
+ * Only the boot structures and the live task heap/loader areas need fixed
+ * RAM. overlays.py derives the upper range from the memory contract and
+ * every program it places in RAM; the linker also includes heap_arena. */
+extern char __game_ram[], __game_ram_low_end[];
+extern char __game_ram_high_start[], __game_ram_end[];
+
+static int ram_contains(uintptr_t from, size_t size, uintptr_t start,
+                        uintptr_t end)
+{
+    return from >= start && from <= end && size <= end - from;
+}
 
 void native_map(void *at, size_t size, const char *what)
 {
-    uintptr_t from = (uintptr_t)at, ram = (uintptr_t)__game_ram;
+    uintptr_t from = (uintptr_t)at;
 
-    if (from < ram || from + size > ram + 0x01000000U) {
+    if (!ram_contains(from, size, (uintptr_t)__game_ram,
+                      (uintptr_t)__game_ram_low_end) &&
+        !ram_contains(from, size, (uintptr_t)__game_ram_high_start,
+                      (uintptr_t)__game_ram_end)) {
         fprintf(stderr, "sa1: can't map %s at %p\n", what, at);
         end_run("stopped", 2);
     }
@@ -424,6 +520,7 @@ static void read_settings(void)
 {
     FILE *in = fopen(ROOT "/settings.txt", "r");
     char line[128], keys[96];
+    int route = 0;
 
     if (!in) {
         return;
@@ -447,14 +544,60 @@ static void read_settings(void)
             extern int sa3ds_fps;
 
             sa3ds_fps = n == 60 ? 60 : 30;
+        } else if (sscanf(line, "meshonce %d", &n) == 1) {
+            extern int sa3ds_mesh_once_keep;
+
+            sa3ds_mesh_once_keep = n;
+        } else if (sscanf(line, "movies %d", &n) == 1) {
+            extern int sa3ds_skip_movies;
+
+            sa3ds_skip_movies = n == 0;
+        } else if (sscanf(line, "corners %d", &n) == 1) {
+            extern int sa3ds_corner_limit;
+
+            sa3ds_corner_limit = n;
+        } else if (sscanf(line, "batchsort %d", &n) == 1) {
+            extern int sa3ds_batch_sort;
+
+            sa3ds_batch_sort = n != 0;
+        } else if (sscanf(line, "resident %d", &n) == 1) {
+            extern int sa3ds_resident;
+
+            sa3ds_resident = n != 0;
         } else if (sscanf(line, "aa %d", &n) == 1) {
             extern int sa3ds_antialias;
 
             sa3ds_antialias = n != 0;
+        } else if (sscanf(line, "profile %d", &n) == 1) {
+            sa3ds_profile = n != 0;
+        } else if (sscanf(line, "taskprofile %d", &n) == 1) {
+            unsigned long from, until;
+
+            sa3ds_task_profile = n != 0;
+            if (sscanf(line, "taskprofile %*d %lu %lu", &from, &until) == 2 &&
+                from < until && until <= UINT32_MAX) {
+                sa3ds_task_profile_from = from;
+                sa3ds_task_profile_until = until;
+            }
         } else if (sscanf(line, "thread %d", &n) == 1) {
             extern int sa3ds_drawing_thread;
 
             sa3ds_drawing_thread = n != 0;
+        } else if (sscanf(line, "route %d", &n) == 1) {
+            route = n != 0;
+        } else if (sscanf(line, "voices %95s", keys) == 1) {
+            /* "voices japanese" plays the disc's own, where the US
+             * release's English voices lie beside it */
+            native_voices_english = strcmp(keys, "japanese") != 0;
+        } else if (sscanf(line, "text %95s", keys) == 1) {
+            /* "text japanese" shows the disc's own, where the US release's
+             * English text lies beside it */
+            native_text_english = strcmp(keys, "japanese") != 0;
+        } else if (sscanf(line, "keyclock %95s", keys) == 1) {
+            /* "keyclock frames" plays a script of keys by the game's frames,
+             * each its interval's vsyncs, in place of the vsyncs as they
+             * pass: a late frame then moves no later line (native.h) */
+            native_keys_by_frame = strcmp(keys, "frames") == 0;
         } else if (sscanf(line, "keys %95s", keys) == 1) {
             /* a script of keys, as the PC's --keys plays one: the pad's
              * record from it in place of the console's buttons */
@@ -462,6 +605,13 @@ static void read_settings(void)
         }
     }
     fclose(in);
+    if (route && native_scripted) {
+        extern int sa3ds_drawing_thread, sa3ds_fps;
+
+        sa3ds_drawing_thread = 0;
+        sa3ds_fps = 30;
+        sa3ds_route_start();
+    }
 }
 
 int main(int argc, char **argv)
@@ -481,6 +631,13 @@ int main(int argc, char **argv)
                (unsigned long)romfs,
                (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) >> 20));
     catch_faults();
+    native_log("sa3ds: fixed RAM %lu bytes, %08lx..%08lx and %08lx..%08lx",
+               (unsigned long)((uintptr_t)__game_ram_low_end - (uintptr_t)__game_ram +
+                               (uintptr_t)__game_ram_end - (uintptr_t)__game_ram_high_start),
+               (unsigned long)(uintptr_t)__game_ram,
+               (unsigned long)(uintptr_t)__game_ram_low_end,
+               (unsigned long)(uintptr_t)__game_ram_high_start,
+               (unsigned long)(uintptr_t)__game_ram_end);
     if (short_of_memory) {
         char words[480];
 
@@ -498,6 +655,12 @@ int main(int argc, char **argv)
         refuse(words);
     }
     read_settings();
+    native_log("sa3ds: detailed timing %s", sa3ds_profile ? "on" : "off");
+    {
+        extern u32 __ctru_heap_size, __ctru_linear_heap_size;
+        native_log("sa3ds: startup heap %lu bytes, linear %lu bytes",
+                   (unsigned long)__ctru_heap_size, (unsigned long)__ctru_linear_heap_size);
+    }
     /* a CIA that carries the disc in its RomFS reads it there; else the
      * disc lies on the SD card */
     native_disc = ROMFS_DISC;
@@ -508,6 +671,14 @@ int main(int argc, char **argv)
     if (!first) {
         refuse("no disc at sdmc:/sa3ds/disc: copy the disc's files there, "
                "1ST_READ.BIN and SONICADV/ among them");
+    }
+    {
+        struct stat us;
+
+        native_disc_extra = strcmp(native_disc, ROMFS_DISC) == 0 ? ROMFS_US : US_ROOT;
+        if (stat(native_disc_extra, &us) != 0) {
+            native_disc_extra = NULL;
+        }
     }
     native_log("sa3ds: the disc at %s", native_disc);
     fclose(first);
@@ -553,6 +724,11 @@ u32 __ctru_linear_heap_size = 12U << 20;
  * heap held 27 MB in use of 61 MB */
 #define HEAP_KEPT (48U << 20)
 
+/* an Old 3DS's split of its 64 MB (__system_allocateHeaps) */
+/* 9 MB: the resident draws' corners take 3 MB of it (backend.cpp) */
+#define OLD_LINEAR (9U << 20)
+#define OLD_HEAP_LEAST (24U << 20)
+
 /* libctru's, which this takes the place of: the heap and the linear heap
  * from the application's memory past the image. libctru's stops the program
  * where there is less than the linear heap asks, before main can say why. a
@@ -563,11 +739,22 @@ extern u32 __ctru_heap, __ctru_heap_size, __ctru_linear_heap;
 extern char *fake_heap_start, *fake_heap_end;
 void mappableInit(u32 address_min, u32 address_max);
 
-/* the game's RAM: 16 MB at SA_3DS_RAM, 0x0c000000, the Dreamcast's own
- * address. it lies in the heap's region, past the heap, so a fixed
- * allocation takes it, and the pointers the disc's files hold into
- * themselves, as Station Square's messages do, point into it as they stand */
-#define GAME_RAM_BYTES 0x01000000U
+/* Keep owner-file pointers at their original addresses. The two mapped
+ * ranges are page aligned by overlays.py; the rest of the logical 16 MiB
+ * window needs no physical memory. This runs before the ordinary heap. */
+static int allocate_game_ram(u32 start, u32 end, u32 *free)
+{
+    u32 at = 0, size = end - start;
+
+    if (*free < size ||
+        R_FAILED(svcControlMemory(&at, start, 0, size, MEMOP_ALLOC,
+                                  MEMPERM_READ | MEMPERM_WRITE))) {
+        return 0;
+    }
+    memset((void *)start, 0, size);
+    *free -= size;
+    return 1;
+}
 
 void __system_allocateHeaps(void)
 {
@@ -587,17 +774,21 @@ void __system_allocateHeaps(void)
     granted_free = free;
     /* the game's RAM first, at its own address in the heap's region: where
      * it can't be had, main tells the player, and nothing reads it */
-    if (free >= GAME_RAM_BYTES &&
-        R_SUCCEEDED(svcControlMemory(&at, SA_3DS_RAM, 0, GAME_RAM_BYTES, MEMOP_ALLOC,
-                                     MEMPERM_READ | MEMPERM_WRITE))) {
-        memset((void *)SA_3DS_RAM, 0, GAME_RAM_BYTES);
-        free -= GAME_RAM_BYTES;
-    } else {
+    if (!allocate_game_ram((u32)__game_ram, (u32)__game_ram_low_end, &free) ||
+        !allocate_game_ram((u32)__game_ram_high_start, (u32)__game_ram_end, &free)) {
         short_of_memory = 1;
     }
     if (free < __ctru_linear_heap_size + HEAP_NEEDED) {
-        short_of_memory = 1;
-        __ctru_linear_heap_size = (free / 2) & ~0xfffU;
+        /* an Old 3DS's 64 MB: the GPU takes OLD_LINEAR, and the heap the
+         * rest, which must hold OLD_HEAP_LEAST. the stages' heaps reached
+         * at most 25.4 MB (Ice Cap, Azahar), and the linear heap held some
+         * 7 MB with the Old 3DS's command and corner buffers */
+        if (free >= OLD_LINEAR + OLD_HEAP_LEAST) {
+            __ctru_linear_heap_size = OLD_LINEAR;
+        } else {
+            short_of_memory = 1;
+            __ctru_linear_heap_size = (free / 2) & ~0xfffU;
+        }
     } else if (free > __ctru_linear_heap_size + HEAP_KEPT) {
         __ctru_linear_heap_size = (free - HEAP_KEPT) & ~0xfffU;
     }

@@ -20,6 +20,7 @@
 #include "sa1.h"
 #ifdef SA_3DS
 #include "load_stats.h"
+#include "task_profile.h"
 
 /* the capture's time on the game's thread, by kind, which the 3DS's log
  * reports (engine/3ds/main.c): models, the hashes among them, and sprites
@@ -27,8 +28,8 @@
 uint64_t sa3ds_ticks_capture[4];
 /* within the models': the state and the matrix, the part, the model's draw,
  * and shape_of */
-uint64_t sa3ds_ticks_model_parts[4];
-#define CAPTURE_TICK() sa3ds_tick()
+uint64_t sa3ds_ticks_model_parts[12];
+#define CAPTURE_TICK() sa3ds_profile_tick()
 #endif
 
 /* what the records read of the game's task, in the host's layout */
@@ -65,6 +66,13 @@ static size_t records_used, records_room, records_most;
 static uint32_t records_refused;
 static FILE *capture;
 static int recording;
+/* A current-picture-only sink can omit draws it would discard anyway. */
+static int visible_only;
+
+void native_capture_visible_only(int on)
+{
+    visible_only = on != 0;
+}
 
 /* the bytes that follow an sa_cap_mesh in its record: a model as
  * SA_MESH_NINJA_INLINE lays it out. MESH_SETS is the most meshsets they hold,
@@ -79,6 +87,7 @@ static uint32_t picture_draws, picture_lost, picture_unowned;
 /* the open picture's number among those begun, and how many drawers' things
  * its draws have named, for nth_of */
 static uint32_t picture_names, names_held;
+static uint32_t names_most; /* the most one picture named */
 static int picture_open;
 /* where the open picture's record lies, and the views its draws were made
  * under, in the order met. a view's id is its place from 1. views_placed
@@ -183,21 +192,40 @@ void native_capture_open(const char *path)
  * taken counts the slots named or GONE, which table_name keeps under
  * TABLE_SLOTS / 2. live counts the names held now, and most the most held at
  * once. named is the key last named, as the table holds it */
+#ifdef SA_3DS
+/* the 3DS's: the stages' busiest table held 1388 names at once (Ice Cap's
+ * meshes, Azahar) of the 4096 a tidy keeps it under, and five tables of
+ * 65536 slots took 5.9 MB of an Old 3DS's 64 */
+#define TABLE_SLOTS (1U << 14)
+#else
 #define TABLE_SLOTS (1U << 16)
+#endif
 #define TABLE_GONE UINT64_MAX
 struct table {
     uint64_t keys[TABLE_SLOTS];
+    /* One bit per live slot keeps aging from reading the empty slots. The
+     * bits are visited in slot order, preserving the capture's free order. */
+    uint32_t occupied[TABLE_SLOTS / 32];
     uint32_t ids[TABLE_SLOTS];
     uint32_t used[TABLE_SLOTS]; /* the picture that last named it */
     /* how many parts of the act's scene read it now: it stays while one does.
      * each part holds at most one name of a table. SCENE_PARTS keeps the held
      * names under a quarter of the slots */
     uint16_t holds[TABLE_SLOTS];
+#ifdef SA_3DS
+    /* 1 where a picture after its first named it again: table_age_once
+     * forgets sooner the names only one picture took */
+    uint8_t again[TABLE_SLOTS];
+#endif
     uint64_t named;
     uint32_t next, taken, kind, live, most;
 };
 
 static uint32_t picture_number;
+#ifdef SA_3DS
+/* the names table_age_once forgot, and its calls */
+static uint32_t once_forgotten, once_ages;
+#endif
 
 static uint32_t table_home(uint64_t key)
 {
@@ -213,6 +241,7 @@ static void table_forget(struct table *table, uint32_t slot)
         emit(SA_CAP_FREE, &life, sizeof life, NULL, 0);
     }
     table->keys[slot] = TABLE_GONE;
+    table->occupied[slot / 32] &= ~(1U << (slot % 32));
     table->live--;
 }
 
@@ -223,6 +252,9 @@ static void table_tidy(struct table *table)
     static uint64_t keys[TABLE_SLOTS];
     static uint32_t ids[TABLE_SLOTS], used[TABLE_SLOTS];
     static uint16_t holds[TABLE_SLOTS];
+#ifdef SA_3DS
+    static uint8_t again[TABLE_SLOTS];
+#endif
     int full = table->live >= TABLE_SLOTS / 4;
     uint32_t live = 0;
 
@@ -237,9 +269,13 @@ static void table_tidy(struct table *table)
         keys[live] = table->keys[i];
         ids[live] = table->ids[i];
         holds[live] = table->holds[i];
+#ifdef SA_3DS
+        again[live] = table->again[i];
+#endif
         used[live++] = table->used[i];
     }
     memset(table->keys, 0, sizeof table->keys);
+    memset(table->occupied, 0, sizeof table->occupied);
     memset(table->holds, 0, sizeof table->holds);
     for (uint32_t i = 0; i < live; i++) {
         uint32_t slot = table_home(keys[i]);
@@ -248,8 +284,12 @@ static void table_tidy(struct table *table)
             slot = (slot + 1) % TABLE_SLOTS;
         }
         table->keys[slot] = keys[i];
+        table->occupied[slot / 32] |= 1U << (slot % 32);
         table->ids[slot] = ids[i];
         table->holds[slot] = holds[i];
+#ifdef SA_3DS
+        table->again[slot] = again[i];
+#endif
         table->used[slot] = used[i];
     }
     table->taken = live;
@@ -280,6 +320,9 @@ static int table_name(struct table *table, uint64_t key, uint32_t *id)
 
     if (table->keys[slot] == key) {
         *id = table->ids[slot];
+#ifdef SA_3DS
+        table->again[slot] |= table->used[slot] != picture_number;
+#endif
         table->used[slot] = picture_number;
         return 0;
     }
@@ -288,8 +331,12 @@ static int table_name(struct table *table, uint64_t key, uint32_t *id)
         slot = table_find(table, key);
     }
     table->keys[slot] = key;
+    table->occupied[slot / 32] |= 1U << (slot % 32);
     table->ids[slot] = *id = table->next++;
     table->used[slot] = picture_number;
+#ifdef SA_3DS
+    table->again[slot] = 0;
+#endif
     table->taken++;
     if (++table->live > table->most) {
         table->most = table->live;
@@ -301,13 +348,49 @@ static int table_name(struct table *table, uint64_t key, uint32_t *id)
  * the act's scene reads */
 static void table_age(struct table *table, uint32_t keep)
 {
-    for (uint32_t i = 0; i < TABLE_SLOTS; i++) {
-        if (table->keys[i] != 0 && table->keys[i] != TABLE_GONE &&
-            table->holds[i] == 0 && picture_number - table->used[i] > keep) {
-            table_forget(table, i);
+    for (uint32_t word = 0; word < TABLE_SLOTS / 32; word++) {
+        uint32_t bits = table->occupied[word];
+
+        while (bits) {
+            uint32_t i = word * 32 + (uint32_t)__builtin_ctz(bits);
+
+            bits &= bits - 1;
+            if (table->holds[i] == 0 &&
+                picture_number - table->used[i] > keep) {
+                table_forget(table, i);
+            }
         }
     }
 }
+
+#ifdef SA_3DS
+/* forget what only one picture named, keep pictures after it, but what a
+ * part of the act's scene reads. an event's shaped models (their points
+ * moved each picture) give a new mesh each picture: kept for table_age's
+ * MESH_KEEP, the Egg Carrier's event (the attract's first demo) held some
+ * 5 MB of them, which ran an Old 3DS's heap out. a name forgotten here that
+ * a later picture wants is named and given again, as any new one is, so the
+ * pictures are the same, though one that comes back (an animation that
+ * loops) costs its making again */
+static void table_age_once(struct table *table, uint32_t keep)
+{
+    once_ages++;
+    for (uint32_t word = 0; word < TABLE_SLOTS / 32; word++) {
+        uint32_t bits = table->occupied[word];
+
+        while (bits) {
+            uint32_t i = word * 32 + (uint32_t)__builtin_ctz(bits);
+
+            bits &= bits - 1;
+            if (table->holds[i] == 0 && !table->again[i] &&
+                picture_number - table->used[i] > keep) {
+                once_forgotten++;
+                table_forget(table, i);
+            }
+        }
+    }
+}
+#endif
 
 /* a part of the act's scene reads key's name from now, so no age or tidy
  * forgets it. it returns key, or 0 where the table holds no such name */
@@ -347,6 +430,17 @@ static inline uint64_t mix(uint64_t hash, const void *data, size_t bytes)
         hash ^= hash >> 29;
         at += 8;
         bytes -= 8;
+    }
+    /* a word's step, where the ARM11 multiplies 64 bits in several
+     * instructions: a model's points leave four bytes where their count is
+     * odd */
+    if (bytes >= 4) {
+        uint32_t word;
+
+        memcpy(&word, at, 4);
+        hash = (hash ^ word) * 0x9e3779b97f4a7c15ULL;
+        at += 4;
+        bytes -= 4;
     }
     while (bytes-- > 0) {
         hash = (hash ^ *at++) * 0x9e3779b97f4a7c15ULL;
@@ -474,10 +568,162 @@ static uint64_t model_bytes(const NJS_MODEL *model,
  * materials before their list, so a list named lately keeps them */
 #define MESH_KEEP 30
 #define AGE_EVERY 16
+#ifdef SA_3DS
+/* a mesh only one picture named goes after sa3ds_mesh_once_keep pictures,
+ * looked for every MESH_ONCE_EVERY (table_age_once). settings.txt's
+ * "meshonce N" sets it, and 0 keeps such a mesh as long as any */
+int sa3ds_mesh_once_keep = 12;
+#define MESH_ONCE_EVERY 4
+#endif
 static struct table meshes = {.kind = SA_KIND_MESH};
 static struct table lists = {.kind = SA_KIND_MATERIAL};
 static struct table materials = {.kind = SA_CAP_MATERIAL};
 static struct table shades = {.kind = SA_REC_SHADE};
+
+/* Only the model pointer, hash and record id are memoized. Geometry stays
+ * in the sink's existing immutable snapshot, borrowed for this call alone. */
+/* each start and return of a task's callback (native_task_step and _draw):
+ * any game code may run between two that differ. the act's land task draws
+ * its entries with nothing but its matrices and draws between them
+ * (src/collision/world.c's world_land_run and world_land_draw), and no draw
+ * writes a model or a color */
+static uint32_t task_runs;
+static const struct task *scene_task; /* the land's task */
+
+#define MESH_MEMOS 512
+#ifdef SA_3DS
+#define MESH_TRUST 8
+#endif
+static struct {
+    uint64_t hash;
+    const NJS_MODEL *model;
+    uint32_t id;
+    /* the run of the land's task that found the model's bytes the hash's,
+     * or 0: within it a draw of the model takes the hash as it stands */
+    uint32_t run;
+#ifdef SA_3DS
+    /* the pictures in a row its bytes matched the snapshot in, and whether
+     * they ever didn't (mesh_of's trust) */
+    uint8_t stable, moved;
+    uint32_t counted; /* the picture whose compare stable last counted */
+#endif
+} mesh_memos[MESH_MEMOS];
+static native_mesh_snapshot mesh_snapshot;
+static uint32_t snapshot_checks, snapshot_matches;
+
+void native_capture_mesh_snapshots(native_mesh_snapshot take)
+{
+    mesh_snapshot = take;
+    memset(mesh_memos, 0, sizeof mesh_memos);
+    snapshot_checks = snapshot_matches = 0;
+}
+
+/* the capture's own snapshots, where the client's lie on another thread:
+ * each memo keeps the bytes the model it holds last gave, as the client
+ * keeps the bytes of the mesh its hash names, all of them within
+ * OWN_SNAPSHOT_ROOM bytes. a memo the room can't take goes without one,
+ * and hashes its model each draw */
+#define OWN_SNAPSHOT_ROOM (1536U * 1024U)
+static int own_snapshots;
+static uint8_t *own_bytes[MESH_MEMOS];
+static uint32_t own_size[MESH_MEMOS], own_room[MESH_MEMOS], own_total;
+
+static const uint8_t *own_snapshot_unused(uint32_t mesh, uint32_t *bytes)
+{
+    (void)mesh;
+    *bytes = 0;
+    return NULL;
+}
+
+void native_capture_own_mesh_snapshots(void)
+{
+    native_capture_mesh_snapshots(own_snapshot_unused);
+    own_snapshots = 1;
+}
+
+static uint32_t mesh_memo_slot(const NJS_MODEL *model)
+{
+    return ((uint32_t)((uintptr_t)model / 4) * 2654435761U) >> 23;
+}
+
+static int words_same(const void *a, const void *b, size_t words);
+
+/* Read no byte outside the retained record. Source polygons may only be
+ * halfword-aligned; use the block comparison only for aligned spans. */
+static int mesh_span_same(const uint8_t *record, uint32_t bytes, uint32_t ref,
+                           const void *source, uint32_t count)
+{
+    uint32_t at = ref - SA_CAP_INLINE_BASE;
+
+    if (ref < SA_CAP_INLINE_BASE || at > bytes || count > bytes - at) {
+        return 0;
+    }
+    const uint8_t *saved = record + at;
+
+    if ((((uintptr_t)source | (uintptr_t)saved) & 3) == 0 && count % 4 == 0) {
+        return words_same(source, saved, count / 4);
+    }
+    return memcmp(source, saved, count) == 0;
+}
+
+static uint32_t mesh_word(const uint8_t *at)
+{
+    uint32_t word;
+
+    memcpy(&word, at, sizeof word);
+    return word;
+}
+
+/* Equality covers every input of model_hash, including mutable strip counts,
+ * UVs and normals. A missing or changed snapshot takes the ordinary hash path. */
+static int model_snapshot_same(const NJS_MODEL *model, struct set_size *sizes,
+                                const uint8_t *record, uint32_t bytes, int spans)
+{
+    uint32_t points = (uint32_t)model->nbPoint;
+
+    if (!record || bytes < 40 || bytes > MESH_ROOM ||
+        points != mesh_word(record + 8) || points > bytes / 12 ||
+        memcmp(&model->nbMeshset, record + 20, 2) != 0 ||
+        memcmp(&model->nbMat, record + 22, 2) != 0 ||
+        memcmp(&model->center, record + 24, 16) != 0 ||
+        (spans && !mesh_span_same(record, bytes, mesh_word(record), model->points, 12 * points))) {
+        return 0;
+    }
+    uint32_t normals = mesh_word(record + 4);
+
+    if ((model->normals != NULL) != (normals != 0) ||
+        (spans && normals && !mesh_span_same(record, bytes, normals, model->normals, 12 * points))) {
+        return 0;
+    }
+    uint32_t sets = mesh_word(record + 12) - SA_CAP_INLINE_BASE;
+
+    if (sets > bytes || model->nbMeshset > (bytes - sets) / 24) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < model->nbMeshset; i++) {
+        const NJS_MESHSET *set = &model->meshsets[i];
+        const uint8_t *saved = record + sets + 24 * i;
+
+        if (memcmp(set, saved, 4) != 0) {
+            return 0;
+        }
+        set_size(set, &sizes[i]);
+        if (sizes[i].halves > bytes / 2 ||
+            (spans && !mesh_span_same(record, bytes, mesh_word(saved + 4),
+                                      set->meshes, 2 * sizes[i].halves))) {
+            return 0;
+        }
+        uint32_t uv = mesh_word(saved + 20);
+
+        if ((set->vertuv != NULL) != (uv != 0) ||
+            (uv && (sizes[i].corners > bytes / 4 ||
+                    (spans && !mesh_span_same(record, bytes, uv, set->vertuv,
+                                              4 * sizes[i].corners))))) {
+            return 0;
+        }
+    }
+    return model_bytes(model, sizes, NULL) == bytes;
+}
 
 /* model's mesh, or SA_CAP_NONE for a model too large for one record. such a
  * model is counted, and takes no name. a name with no record would leave its
@@ -495,7 +741,98 @@ static uint32_t mesh_of(const NJS_MODEL *model)
 #ifdef SA_3DS
     uint64_t hashing = CAPTURE_TICK();
 #endif
-    hash = model_hash(model, sizes);
+    uint32_t memo = 0;
+    uint32_t snapshot_bytes = 0;
+    const uint8_t *snapshot = NULL;
+
+    int land = scene_task != NULL && sa1_step_task == scene_task && task_runs != 0;
+
+    if (mesh_snapshot && land) {
+        memo = mesh_memo_slot(model);
+        if (mesh_memos[memo].model == model && mesh_memos[memo].run == task_runs) {
+            /* the land's run named it already, so the name stands */
+            if (!table_name(&meshes, mesh_memos[memo].hash, &id)) {
+#ifdef SA_3DS
+                sa3ds_ticks_capture[1] += CAPTURE_TICK() - hashing;
+#endif
+                return id;
+            }
+            /* a name the run lost goes as any new one does */
+            (void)model_hash(model, sizes);
+            sa_cap_mesh again = {.mesh = id, .format = SA_MESH_NINJA_INLINE};
+
+            emit(SA_CAP_MESH, &again, sizeof again, mesh_bytes,
+                 (uint32_t)model_bytes(model, sizes, mesh_bytes));
+            mesh_memos[memo].id = id;
+            return id;
+        }
+    }
+    if (mesh_snapshot) {
+        memo = mesh_memo_slot(model);
+        if (mesh_memos[memo].model == model) {
+            if (!own_snapshots) {
+                snapshot = mesh_snapshot(mesh_memos[memo].id, &snapshot_bytes);
+            } else if (own_size[memo] != 0) {
+                snapshot = own_bytes[memo];
+                snapshot_bytes = own_size[memo];
+            }
+        }
+    }
+    if (snapshot) {
+        snapshot_checks++;
+    }
+#ifdef SA_3DS
+    /* a model whose bytes matched the snapshot MESH_TRUST pictures in a row,
+     * and never failed to, has its spans compared in one picture of
+     * MESH_TRUST, each memo's in its own; its counts, sizes and center
+     * every draw. the name only chooses what the backend draws, so a change
+     * shows at most MESH_TRUST pictures late, and a model the game moves
+     * keeps every compare */
+    int spans = !snapshot || mesh_memos[memo].moved ||
+                mesh_memos[memo].stable < MESH_TRUST ||
+                ((picture_number + memo) & (MESH_TRUST - 1)) == 0;
+#else
+    int spans = 1;
+#endif
+    if (snapshot && model_snapshot_same(model, sizes, snapshot, snapshot_bytes, spans)) {
+        hash = mesh_memos[memo].hash;
+        snapshot_matches++;
+#ifdef SA_3DS
+        if (spans && mesh_memos[memo].stable < 255 &&
+            mesh_memos[memo].counted != picture_number) {
+            mesh_memos[memo].stable++;
+            mesh_memos[memo].counted = picture_number;
+        }
+#endif
+    } else {
+#ifdef SA_3DS
+        if (snapshot) {
+            mesh_memos[memo].moved = 1;
+            mesh_memos[memo].stable = 0;
+        }
+#endif
+        hash = model_hash(model, sizes);
+        if (own_snapshots) {
+            /* the memo's bytes become this model's, where the room holds */
+            uint64_t n = model_bytes(model, sizes, NULL);
+
+            own_size[memo] = 0;
+            if (n <= MESH_ROOM && n > own_room[memo] &&
+                own_total - own_room[memo] + n <= OWN_SNAPSHOT_ROOM) {
+                uint8_t *more = realloc(own_bytes[memo], (size_t)n);
+
+                if (more != NULL) {
+                    own_total += (uint32_t)n - own_room[memo];
+                    own_bytes[memo] = more;
+                    own_room[memo] = (uint32_t)n;
+                }
+            }
+            if (n <= own_room[memo]) {
+                model_bytes(model, sizes, own_bytes[memo]);
+                own_size[memo] = (uint32_t)n;
+            }
+        }
+    }
 #ifdef SA_3DS
     sa3ds_ticks_capture[1] += CAPTURE_TICK() - hashing;
 #endif
@@ -508,6 +845,18 @@ static uint32_t mesh_of(const NJS_MODEL *model)
 
         emit(SA_CAP_MESH, &mesh, sizeof mesh, mesh_bytes,
              (uint32_t)model_bytes(model, sizes, mesh_bytes));
+    }
+    if (mesh_snapshot) {
+#ifdef SA_3DS
+        if (mesh_memos[memo].model != model) {
+            mesh_memos[memo].stable = 0;
+            mesh_memos[memo].moved = 0;
+        }
+#endif
+        mesh_memos[memo].model = model;
+        mesh_memos[memo].hash = hash;
+        mesh_memos[memo].id = id;
+        mesh_memos[memo].run = land ? task_runs : 0;
     }
     return id;
 }
@@ -917,27 +1266,96 @@ static void to_world(float world[12])
     }
 }
 
+/* a word that may name another type's, as the layer's Uint32 colors are */
+typedef uint32_t __attribute__((may_alias)) any_word;
+
+/* memcmp's equality for aligned spans, eight words a turn. On ARM11 each
+ * side's eight words come in two block loads. */
+static int words_same(const void *a_words, const void *b_words, size_t count)
+{
+    const any_word *a = a_words;
+    const any_word *b = b_words;
+    size_t i = 0;
+
+#if defined(__arm__) && !defined(__thumb__)
+    if (count >= 8) {
+        size_t blocks = count / 8;
+        uint32_t differ;
+
+        __asm__ volatile(
+            "1:\n\t"
+            "ldmia %[a]!, {r4, r5, r6, r7}\n\t"
+            "ldmia %[b]!, {r8, r9, r10, r12}\n\t"
+            "eor r4, r4, r8\n\t"
+            "eor r5, r5, r9\n\t"
+            "orr r4, r4, r5\n\t"
+            "eor r6, r6, r10\n\t"
+            "orr r4, r4, r6\n\t"
+            "eor r7, r7, r12\n\t"
+            "orr %[d], r4, r7\n\t"
+            "ldmia %[a]!, {r4, r5, r6, r7}\n\t"
+            "ldmia %[b]!, {r8, r9, r10, r12}\n\t"
+            "eor r4, r4, r8\n\t"
+            "eor r5, r5, r9\n\t"
+            "orr r4, r4, r5\n\t"
+            "eor r6, r6, r10\n\t"
+            "orr r4, r4, r6\n\t"
+            "eor r7, r7, r12\n\t"
+            "orr r4, r4, r7\n\t"
+            "orrs %[d], %[d], r4\n\t"
+            "bne 2f\n\t"
+            "subs %[n], %[n], #1\n\t"
+            "bne 1b\n"
+            "2:\n\t"
+            : [a] "+r"(a), [b] "+r"(b), [n] "+r"(blocks), [d] "=&r"(differ)
+            :
+            : "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r12", "cc",
+              "memory");
+        if (differ != 0) {
+            return 0;
+        }
+        count &= 7;
+    }
+#endif
+    for (; i + 8 <= count; i += 8) {
+        uint32_t d = (a[i] ^ b[i]) | (a[i + 1] ^ b[i + 1]) |
+                     (a[i + 2] ^ b[i + 2]) | (a[i + 3] ^ b[i + 3]) |
+                     (a[i + 4] ^ b[i + 4]) | (a[i + 5] ^ b[i + 5]) |
+                     (a[i + 6] ^ b[i + 6]) | (a[i + 7] ^ b[i + 7]);
+
+        if (d != 0) {
+            return 0;
+        }
+    }
+    for (; i < count; i++) {
+        if (a[i] != b[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* the palettes as they stand, for the picture about to open or the draw about
  * to be made. where they changed since the last version given, they get a new
  * version. either way palettes_words then holds the last version given. the
  * adapter keeps only the last, so a value held before gets a new version too */
 static void snap_palettes(void)
 {
-    static uint32_t last[sizeof palettes_words / 4];
-
     _Static_assert(sizeof palettes_words == sizeof sa1_live_colors,
                    "the capture's palettes aren't the layer's");
-    memcpy(palettes_words, sa1_live_colors, sizeof palettes_words);
-    if (palettes_id < 0 || memcmp(last, palettes_words, sizeof last) != 0) {
-        uint32_t id = (uint32_t)++palettes_id;
-        /* sa_cap_palettes' head and id, which its words follow */
-        uint8_t record[offsetof(sa_cap_palettes, words)];
-
-        memcpy(last, palettes_words, sizeof last);
-        memcpy(record + offsetof(sa_cap_palettes, palettes), &id, sizeof id);
-        emit(SA_CAP_PALETTES, record, sizeof record, palettes_words,
-             sizeof palettes_words);
+    /* palettes_words holds the last version given, which nothing else
+     * writes: words that still match it need no copy */
+    if (palettes_id >= 0 &&
+        words_same(palettes_words, sa1_live_colors, sizeof palettes_words / 4)) {
+        return;
     }
+    uint32_t id = (uint32_t)++palettes_id;
+    /* sa_cap_palettes' head and id, which its words follow */
+    uint8_t record[offsetof(sa_cap_palettes, words)];
+
+    memcpy(palettes_words, sa1_live_colors, sizeof palettes_words);
+    memcpy(record + offsetof(sa_cap_palettes, palettes), &id, sizeof id);
+    emit(SA_CAP_PALETTES, record, sizeof record, palettes_words, sizeof palettes_words);
 }
 
 /* the palettes ahead of a palette draw of points points under palette. the
@@ -952,24 +1370,29 @@ static void snap_palettes(void)
 uint32_t sa3ds_palette_versions;
 #endif
 
-/* whether words words at a and b are alike: the 3DS's newlib compares a word
- * an iteration, and a palette draw compares thousands of them, each draw */
-static int words_alike(const uint32_t *a, const uint32_t *b, size_t words)
-{
-    size_t i = 0;
+/* each start and return of a task's callback (native_task_step and _draw):
+ * any game code may run between two that differ. palettes_seen is the run of
+ * the act's land task its compares below were made in, palettes_blocks the
+ * palette blocks of PALETTE_WORDS they found the snapshot to hold, the
+ * ninth the unlit offsets' first block, and palettes_offsets the unlit
+ * offsets so found */
+static uint32_t palettes_seen = UINT32_MAX;
+static uint32_t palettes_blocks;
+static size_t palettes_offsets;
 
-    for (; i + 8 <= words; i += 8) {
-        uint32_t d = (a[i] ^ b[i]) | (a[i + 1] ^ b[i + 1]) |
-                     (a[i + 2] ^ b[i + 2]) | (a[i + 3] ^ b[i + 3]) |
-                     (a[i + 4] ^ b[i + 4]) | (a[i + 5] ^ b[i + 5]) |
-                     (a[i + 6] ^ b[i + 6]) | (a[i + 7] ^ b[i + 7]);
+/* words_same of every other word, from a and b on: count words compared */
+static int halves_same(const uint32_t *a, const uint32_t *b, size_t count)
+{
+    for (size_t i = 0; i + 4 <= count; i += 4) {
+        uint32_t d = (a[2 * i] ^ b[2 * i]) | (a[2 * i + 2] ^ b[2 * i + 2]) |
+                     (a[2 * i + 4] ^ b[2 * i + 4]) | (a[2 * i + 6] ^ b[2 * i + 6]);
 
         if (d != 0) {
             return 0;
         }
     }
-    for (; i < words; i++) {
-        if (a[i] != b[i]) {
+    for (size_t i = count & ~(size_t)3; i < count; i++) {
+        if (a[2 * i] != b[2 * i]) {
             return 0;
         }
     }
@@ -985,14 +1408,62 @@ static void palettes_drawn(uint32_t palette, int32_t points, int specular)
                      : points > SA_CAP_UNLIT_OFFSETS ? SA_CAP_UNLIT_OFFSETS
                                                      : (size_t)points;
 
-    if (!words_alike(&palettes_words[from], &sa1_live_colors[from],
-                     (specular ? 2 : 1) * PALETTE_WORDS) ||
-        !words_alike(&palettes_words[unlit], &sa1_live_colors[unlit],
+    /* the halves of the blocks the draw reads, bit 2b a block's even words
+     * and 2b + 1 its odd ones: its palette's base colors, the even words,
+     * and the offset colors of its own palette, the odd words, or where it
+     * is specular those of the next (scene.cpp's placed) */
+    uint32_t next = specular ? palette + 1 : palette;
+    uint32_t halves = (1U << (2 * palette)) | (1U << (2 * next + 1));
+    /* the act's land task draws its entries one after another with nothing
+     * but its matrices and draws between them (src/collision/world.c's
+     * world_land_run and world_land_draw), and no draw writes a color. so
+     * within one run of it, what a compare found holds for the next draw */
+    int land = scene_task != NULL && sa1_step_task == scene_task;
+
+    _Static_assert(sizeof sa1_live_colors[0] == 4,
+                   "the layer's colors aren't words");
+    if (land && palettes_seen == task_runs && (palettes_blocks & halves) == halves &&
+        palettes_offsets >= offsets) {
+        return;
+    }
+    /* only the words the draw reads: one it doesn't that changed reaches
+     * the next draw that reads it, which finds it apart from the last
+     * version given and gives a new one */
+    int same;
+
+    if (!specular) {
+        same = words_same(&palettes_words[from], &sa1_live_colors[from], PALETTE_WORDS);
+    } else {
+        const size_t odd = next * PALETTE_WORDS + 1;
+
+        same = halves_same((const uint32_t *)&palettes_words[from],
+                           (const uint32_t *)&sa1_live_colors[from], PALETTE_WORDS / 2) &&
+               halves_same((const uint32_t *)&palettes_words[odd],
+                           (const uint32_t *)&sa1_live_colors[odd], PALETTE_WORDS / 2);
+    }
+    if (!same ||
+        !words_same(&palettes_words[unlit], &sa1_live_colors[unlit],
                      offsets)) {
 #ifdef SA_3DS
         sa3ds_palette_versions++;
 #endif
         snap_palettes();
+        /* the snapshot now holds every word */
+        halves = 0x3ffffU;
+        offsets = SA_CAP_UNLIT_OFFSETS;
+    }
+    if (land) {
+        if (palettes_seen != task_runs) {
+            palettes_seen = task_runs;
+            palettes_blocks = 0;
+            palettes_offsets = 0;
+        }
+        palettes_blocks |= halves;
+        palettes_offsets = offsets > palettes_offsets ? offsets : palettes_offsets;
+        /* the ninth block is the unlit offsets' first */
+        if (palettes_offsets >= PALETTE_WORDS) {
+            palettes_blocks |= 3U << 16;
+        }
     }
 }
 
@@ -1065,12 +1536,26 @@ static sa_view view_now(void)
  * draw on the screen needs no view of its own, and then takes SA_VIEWS. a
  * view counts each draw it places, so a caller asks once nothing else can
  * lose its draw */
+/* memcmp's equality for two views, a word at a time: each draw asks it */
+static inline int view_same(const sa_view *a, const sa_view *b)
+{
+    const any_word *x = (const any_word *)a;
+    const any_word *y = (const any_word *)b;
+    uint32_t differ = 0;
+
+    _Static_assert(sizeof *a % 4 == 0, "a view isn't whole words");
+    for (size_t i = 0; i < sizeof *a / 4; i++) {
+        differ |= x[i] ^ y[i];
+    }
+    return differ == 0;
+}
+
 static uint8_t view_id(int placed)
 {
     sa_view now = view_now();
     uint32_t id = view_count;
 
-    while (id > 0 && memcmp(&views[id - 1], &now, sizeof now) != 0) {
+    while (id > 0 && !view_same(&views[id - 1], &now)) {
         id--;
     }
     if (id == 0) {
@@ -1247,8 +1732,14 @@ void native_task_step(struct task *task, void (*step)(struct task *task))
 {
     struct task *outer = sa1_step_task;
 
+    task_runs++;
     sa1_step_task = task;
+#ifdef SA_3DS
+    if (sa3ds_task_profile) sa3ds_profile_task_run(task, step, 0);
+    else
+#endif
     present_run(task, step);
+    task_runs++;
     sa1_step_task = outer;
 }
 
@@ -1261,8 +1752,14 @@ void native_task_draw(struct task *task, void (*draw)(struct task *task))
     if (recording) {
         (void)serial_of(task);
     }
+    task_runs++;
     sa1_step_task = task;
+#ifdef SA_3DS
+    if (sa3ds_task_profile) sa3ds_profile_task_run(task, draw, 1);
+    else
+#endif
     present_draw(task, draw);
+    task_runs++;
     sa1_step_task = outer;
 }
 
@@ -1311,7 +1808,13 @@ static uint32_t shape_of(const NJS_MODEL *model)
  * one's nth. a slot is the open picture's where its picture equals
  * picture_names. begin_picture steps picture_names, so no slot is cleared.
  * every draw no task owns counts as one drawer's */
+#ifdef SA_3DS
+/* the 3DS's: the stages' busiest picture named 307 (Sky Deck, Azahar) of the
+ * 4096 these hold, where 1 << 17 took 2 MB of an Old 3DS's 64 */
+#define NAME_SLOTS (1U << 13)
+#else
 #define NAME_SLOTS (1U << 17)
+#endif
 static struct {
     uint64_t name; /* the drawer's instance, then the thing */
     uint32_t picture, count;
@@ -1337,6 +1840,7 @@ static int nth_of(uint32_t instance, uint32_t thing, uint32_t *nth)
             return 0;
         }
         names_held++;
+        names_most = names_held > names_most ? names_held : names_most;
         names[slot].name = name;
         names[slot].picture = picture_names;
         names[slot].count = 0;
@@ -1603,7 +2107,14 @@ static int model_draw(const NJS_MODEL *model, uint8_t mode,
         records_refused++;
         return 0;
     }
+#ifdef SA_3DS
+    uint64_t named_at = CAPTURE_TICK();
+#endif
     mesh = mesh_of(model);
+#ifdef SA_3DS
+    uint64_t meshed_at = CAPTURE_TICK();
+    sa3ds_ticks_model_parts[8] += meshed_at - named_at;
+#endif
     if (mesh == SA_CAP_NONE) {
         return 0;
     }
@@ -1619,6 +2130,10 @@ static int model_draw(const NJS_MODEL *model, uint8_t mode,
             material_as_drawn(&model->mats[i], mode, state, specular));
         keys[i] = materials.named;
     }
+#ifdef SA_3DS
+    uint64_t listed_at = CAPTURE_TICK();
+    sa3ds_ticks_model_parts[9] += listed_at - meshed_at;
+#endif
     if (mode == SA_SHADE_RAMP) {
         sa1_easy_light(light, &shade.ambient, &shade.diffuse);
     } else if (mode == SA_SHADE_LINEAR) {
@@ -1644,6 +2159,10 @@ static int model_draw(const NJS_MODEL *model, uint8_t mode,
     reads->list = lists.named;
     draw->tint = argb(c->a, c->r, c->g, c->b);
     draw->shade = shade_of(shade);
+#ifdef SA_3DS
+    sa3ds_ticks_model_parts[10] += CAPTURE_TICK() - listed_at;
+    sa3ds_ticks_model_parts[11] += count;
+#endif
     return 1;
 }
 
@@ -1659,7 +2178,13 @@ static int model_draw(const NJS_MODEL *model, uint8_t mode,
  * never reaches a reader, and moves no hold. a reader copies shades and
  * materials as parts and lists are given. so they go as any name does. a
  * material named again finds its list by materials_of's key */
+#ifdef SA_3DS
+/* under a quarter of the 3DS's TABLE_SLOTS: the stages measured held at most
+ * 381 parts (Emerald Coast, Azahar) */
+#define SCENE_PARTS 4095
+#else
 #define SCENE_PARTS 8192
+#endif
 _Static_assert(SCENE_PARTS < TABLE_SLOTS / 4 && SCENE_PARTS <= UINT16_MAX,
                "the scene's parts outgrow what a table holds for them");
 struct part {
@@ -1674,28 +2199,236 @@ struct part {
 static struct part parts[SCENE_PARTS];
 static uint32_t part_heads[SCENE_PARTS]; /* a chain's first part, from 1 */
 static uint32_t part_count;
+static uint32_t parts_most; /* the most an act's scene held */
 static uint32_t parts_drawn[SCENE_PARTS]; /* in the open picture, from 0 */
 static uint32_t parts_drawn_count;
 /* TRUE from native_land_loaded's scene until native_land_released, and that
  * scene's name */
 static int scene_stays;
 static uint32_t scene_name;
-static const struct task *scene_task; /* the land's task */
 
 static uint32_t part_home(const NJS_MODEL *model)
 {
     return (uint32_t)(((uintptr_t)model / 4) * 2654435761U) % SCENE_PARTS;
 }
 
+/* the parts by model and place, so a part found where it stood takes no walk
+ * of its model's chain: each chain of exact_heads holds the parts whose
+ * model and world key there, from 1, by exact_next. a world with a value
+ * that isn't finite keys nowhere, and its part goes uncounted here. -0 keys
+ * as 0, so worlds that key alike and compare equal are those part_drawn
+ * finds no distance between */
+#define EXACT_SLOTS 4096
+static uint32_t exact_heads[EXACT_SLOTS];
+static uint32_t exact_next[SCENE_PARTS];
+static uint16_t exact_slot[SCENE_PARTS]; /* where a part keys, or EXACT_SLOTS */
+
+static uint32_t exact_key(const NJS_MODEL *model, const float world[12])
+{
+    uint32_t h = (uint32_t)(uintptr_t)model * 2654435761U;
+
+    for (int i = 0; i < 12; i++) {
+        uint32_t bits;
+        float v = world[i] == 0.0F ? 0.0F : world[i];
+
+        if (!isfinite(v)) {
+            return EXACT_SLOTS;
+        }
+        memcpy(&bits, &v, sizeof bits);
+        h = (h ^ bits) * 0x01000193U;
+        h ^= h >> 15;
+    }
+    return h % EXACT_SLOTS;
+}
+
+static int same_world(const float a[12], const float b[12])
+{
+    for (int i = 0; i < 12; i++) {
+        if (!(a[i] == b[i])) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static void exact_add(uint32_t index)
+{
+    uint32_t slot = exact_key(parts[index].model, parts[index].world);
+
+    exact_slot[index] = (uint16_t)slot;
+    if (slot == EXACT_SLOTS) {
+        return;
+    }
+    exact_next[index] = exact_heads[slot];
+    exact_heads[slot] = index + 1;
+}
+
+static void exact_remove(uint32_t index)
+{
+    uint32_t slot = exact_slot[index];
+
+    if (slot == EXACT_SLOTS) {
+        return;
+    }
+    for (uint32_t *at = &exact_heads[slot]; *at != 0; at = &exact_next[*at - 1]) {
+        if (*at == index + 1) {
+            *at = exact_next[index];
+            return;
+        }
+    }
+}
+
 /* the part the land's task draws as it draws model at world, or null. of the
  * model's parts it is the one that stood nearest, and it moves to world */
+/* the parts the land's task found, in the order of its draws, for its last
+ * run and the one it makes now: the same draw of the next run starts its
+ * search from the part it found */
+#define SEQ_PARTS 4096
+static uint32_t seq_last[SEQ_PARTS], seq_now[SEQ_PARTS]; /* from 1 */
+static uint32_t seq_last_count, seq_count, seq_run;
+
+static void seq_turn(void)
+{
+    if (seq_run != task_runs) {
+        memcpy(seq_last, seq_now, seq_count * sizeof seq_now[0]);
+        seq_last_count = seq_count;
+        seq_count = 0;
+        seq_run = task_runs;
+    }
+}
+
+static struct part *part_seed(const NJS_MODEL *model)
+{
+    seq_turn();
+    if (seq_count < seq_last_count && seq_last[seq_count] != 0 &&
+        seq_last[seq_count] <= part_count &&
+        parts[seq_last[seq_count] - 1].model == model) {
+        return &parts[seq_last[seq_count] - 1];
+    }
+    return NULL;
+}
+
+static void part_seen(uint32_t index)
+{
+    seq_turn();
+    if (seq_count < SEQ_PARTS) {
+        seq_now[seq_count++] = index + 1;
+    }
+}
+
+/* the walk's choice among model's parts, given seed among them: the nearest
+ * to world, and of those as near the newest, the chain's first. the walk
+ * keeps the chain's first part where its distance is no number, and so does
+ * this; null where the seed's distance is no number either */
+static struct part *nearest_from(const NJS_MODEL *model, const float world[12],
+                                 struct part *seed)
+{
+    double least = 0;
+    struct part *found = seed;
+    int first = TRUE;
+
+    for (int i = 0; i < 12; i++) {
+        double d = (double)seed->world[i] - world[i];
+
+        least += d * d;
+    }
+    if (least != least) {
+        return NULL;
+    }
+    for (uint32_t at = part_heads[part_home(model)]; at != 0;
+         at = parts[at - 1].next) {
+        struct part *part = &parts[at - 1];
+
+        if (part->model != model) {
+            continue;
+        }
+        if (first) {
+            /* the chain's first, which the walk keeps where its distance is
+             * no number */
+            double own = 0;
+
+            first = FALSE;
+            for (int i = 0; i < 12; i++) {
+                double d = (double)part->world[i] - world[i];
+
+                own += d * d;
+            }
+            if (own != own) {
+                return part;
+            }
+        }
+        if (part == seed) {
+            continue;
+        }
+        int newer = part > found;
+        double along_x = (double)part->world[3] - world[3];
+        double bound = along_x * along_x;
+
+        if (bound > least || (bound == least && !newer)) {
+            continue;
+        }
+        double apart = 0;
+
+        for (int i = 0; i < 12 && apart <= least; i++) {
+            double d = (double)part->world[i] - world[i];
+
+            apart += d * d;
+        }
+        if (apart < least || (apart == least && newer)) {
+            found = part;
+            least = apart;
+        }
+    }
+    return found;
+}
+
 static struct part *part_drawn(const NJS_MODEL *model, const float world[12])
 {
     struct part *found = NULL;
     double least = 0;
+    int measured = FALSE;
 
     if (!scene_task || sa1_step_task != scene_task) {
         return NULL;
+    }
+    /* the walk below finds the first of the chain that stands at world,
+     * where one does: the chain runs from the newest part, so that is the
+     * newest of the model's parts that stand there */
+    uint32_t slot = exact_key(model, world);
+
+    if (slot != EXACT_SLOTS) {
+        uint32_t newest = 0;
+
+        for (uint32_t at = exact_heads[slot]; at != 0; at = exact_next[at - 1]) {
+            if (at > newest && parts[at - 1].model == model &&
+                same_world(parts[at - 1].world, world)) {
+                newest = at;
+            }
+        }
+        if (newest != 0) {
+            memcpy(parts[newest - 1].world, world, 12 * sizeof world[0]);
+            part_seen(newest - 1);
+            return &parts[newest - 1];
+        }
+        /* a part that moves: the walk finds the nearest, the newest of
+         * those as near. the part this draw found in the land's last run
+         * bounds the distance from the start, so the others' x alone
+         * rejects most */
+        struct part *seed = part_seed(model);
+
+        if (seed != NULL) {
+            struct part *nearest = nearest_from(model, world, seed);
+
+            if (nearest != NULL) {
+                uint32_t index = (uint32_t)(nearest - parts);
+
+                exact_remove(index);
+                memcpy(nearest->world, world, 12 * sizeof world[0]);
+                exact_add(index);
+                part_seen(index);
+                return nearest;
+            }
+        }
     }
     for (uint32_t at = part_heads[part_home(model)]; at != 0;
          at = parts[at - 1].next) {
@@ -1705,18 +2438,53 @@ static struct part *part_drawn(const NJS_MODEL *model, const float world[12])
         if (part->model != model) {
             continue;
         }
-        for (int i = 0; i < 12; i++) {
+        if (!found) {
+            found = part;
+            continue;
+        }
+        /* a model with one part needs no distance. when another part shares
+         * it, measure the first in the same order as every later candidate */
+        if (!measured) {
+            for (int i = 0; i < 12; i++) {
+                double d = (double)found->world[i] - world[i];
+
+                least += d * d;
+            }
+            measured = TRUE;
+            if (least == 0) {
+                break; /* none stands nearer than where it stands */
+            }
+        }
+        /* one squared component is already a lower bound on the whole
+         * distance. repeated land entries usually differ along x, so reject
+         * those before counting the rotation's first three components */
+        double along_x = (double)part->world[3] - world[3];
+
+        if (along_x * along_x >= least) {
+            continue;
+        }
+        /* a sum of squares only grows, so a part that already stands as far
+         * as the nearest found can't take its place, and stops counting */
+        for (int i = 0; i < 12 && apart < least; i++) {
             double d = (double)part->world[i] - world[i];
 
             apart += d * d;
         }
-        if (!found || apart < least) {
+        if (apart < least) {
             found = part;
             least = apart;
+            if (least == 0) {
+                break; /* none stands nearer than where it stands */
+            }
         }
     }
     if (found) {
+        uint32_t index = (uint32_t)(found - parts);
+
+        exact_remove(index);
         memcpy(found->world, world, 12 * sizeof world[0]);
+        exact_add(index);
+        part_seen(index);
     }
     return found;
 }
@@ -1776,10 +2544,29 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
     if (!picture_open) {
         begin_picture();
     }
+    if (visible_only && (flags & SA_DRAW_OUT)) {
+        /* Keep the picture even when every model is out. Keep the hidden
+         * call's part matching and naming too, so later visible draws have
+         * the same instance/thing/nth. No consumer of this mode needs the
+         * hidden call's mesh, materials, shade or palette snapshot. */
+        float world[12];
+        uint32_t owner, nth;
+
+        to_world(world);
+        part = part_drawn(model, world);
+        owner = instance();
+        if (!part && !nth_of(owner, shape_of(model), &nth)) {
+            picture_lost++;
+        }
+        return;
+    }
 #ifdef SA_3DS
     uint64_t t0 = CAPTURE_TICK(), t1, t2, t3;
 #endif
     struct draw_state state = state_now(header, attrs);
+#ifdef SA_3DS
+    uint64_t tp = CAPTURE_TICK();
+#endif
 
     if (mode == SA_SHADE_PALETTE) {
         /* specular as model_draw finds it, by the first meshset's material,
@@ -1787,8 +2574,8 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
          * to tell, both */
         int specular = 1;
 
-        if (model->mats != NULL && model->meshsets != NULL &&
-            materials_named(model) != 0) {
+        if (model->nbMeshset != 0 && model->mats != NULL &&
+            model->meshsets != NULL && materials_named(model) != 0) {
             const NJS_MATERIAL *first =
                 &model->mats[model->meshsets->type_matId & MATERIAL_ID];
 
@@ -1797,7 +2584,16 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
                        first->specular.color != 0;
         }
         palettes_drawn(state.palette, model->nbPoint, specular);
+#ifdef SA_3DS
+        sa3ds_ticks_model_parts[7]++;
+#endif
     }
+#ifdef SA_3DS
+    uint64_t tw = CAPTURE_TICK();
+    sa3ds_ticks_model_parts[4] += tp - t0;
+    sa3ds_ticks_model_parts[5] += tw - tp;
+    sa3ds_ticks_model_parts[6]++;
+#endif
     to_world(draw.object_to_world);
 #ifdef SA_3DS
     t1 = CAPTURE_TICK();
@@ -1919,6 +2715,13 @@ static void part_give(const NJS_MODEL *model, const struct draw_state *state,
 
     if (part_count == SCENE_PARTS ||
         !model_draw(model, SA_SHADE_PALETTE, state, &draw, &reads)) {
+        static int told;
+
+        if (part_count == SCENE_PARTS && !told) {
+            told = 1;
+            fprintf(stderr, "sa1: the act's scene is full at %u parts: "
+                            "SCENE_PARTS needs more room\n", SCENE_PARTS);
+        }
         (*lost)++;
         return;
     }
@@ -1932,7 +2735,9 @@ static void part_give(const NJS_MODEL *model, const struct draw_state *state,
     memcpy(part->world, draw.object_to_world, sizeof part->world);
     part->reads.mesh = table_hold(&meshes, reads.mesh);
     part->reads.list = table_hold(&lists, reads.list);
+    exact_add(part_count);
     part_heads[home] = ++part_count;
+    parts_most = part_count > parts_most ? part_count : parts_most;
     emit(SA_REC_DRAW, &draw, sizeof draw, NULL, 0);
 }
 
@@ -2199,6 +3004,7 @@ void native_land_released(void)
     part_count = 0;
     parts_drawn_count = 0;
     memset(part_heads, 0, sizeof part_heads);
+    memset(exact_heads, 0, sizeof exact_heads);
     memset(meshes.holds, 0, sizeof meshes.holds);
     memset(lists.holds, 0, sizeof lists.holds);
 }
@@ -2792,6 +3598,14 @@ int sa1_frame_shown;
  * frame_wait returns, sa1_frame_shown is TRUE and the overlay draws nothing */
 void __wrap_frame_wait(void)
 {
+    extern int frame_interval;
+
+    /* the frame's vsyncs as the game set them, not as they passed: a script
+     * of keys that plays by them reaches the same frames however late each
+     * ran (native.h). a skip's interval of 0 adds none */
+    if (frame_interval > 0) {
+        native_frame_vsyncs += (unsigned long)frame_interval;
+    }
     if (draw_off == TRUE || (split_shown && present_shown(0) != SHOWN_BOTH)) {
         sa1_picture_drop();
     } else {
@@ -2834,6 +3648,11 @@ void sa1_picture_end(void)
             table_age(&materials, MESH_KEEP);
             table_age(&shades, MESH_KEEP);
         }
+#ifdef SA_3DS
+        else if (sa3ds_mesh_once_keep > 0 && picture_number % MESH_ONCE_EVERY == 0) {
+            table_age_once(&meshes, (uint32_t)sa3ds_mesh_once_keep);
+        }
+#endif
     }
     if (capture && records_used) {
         fwrite(records, 1, records_used, capture);
@@ -2869,10 +3688,24 @@ void sa1_names_report(void)
     }
     fprintf(stderr, "sa1: the adapter's palettes: %d versions given\n",
             palettes_id + 1);
+    if (mesh_snapshot) {
+#ifdef SA_3DS
+        fprintf(stderr,
+                "sa1: meshes one picture named: %u forgotten soon, in %u "
+                "looks\n",
+                once_forgotten, once_ages);
+#endif
+        fprintf(stderr, "sa1: mesh snapshots matched %u of %u borrowed\n",
+                snapshot_matches, snapshot_checks);
+    }
     fprintf(stderr,
             "sa1: the adapter's tasks took at most %u slots of %u, and a "
             "picture's records at most %zu bytes\n",
             serial_most, TASK_SLOTS, records_most);
+    fprintf(stderr, "sa1: the act's scene held at most %u parts of %u\n",
+            parts_most, SCENE_PARTS);
+    fprintf(stderr, "sa1: a picture named at most %u drawers' things of %u\n",
+            names_most, NAME_SLOTS / 2);
     fprintf(stderr,
             "sa1: the adapter left out %u records as more than a record "
             "holds, a mesh's or a list's once for each draw or part of a "

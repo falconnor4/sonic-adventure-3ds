@@ -10,8 +10,10 @@
 #ifndef ENGINE_PC_SCENE_H
 #define ENGINE_PC_SCENE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
+#include <unordered_map>
 #include <vector>
 
 #include "raster.h"
@@ -29,6 +31,14 @@ struct MeshView {
     uint32_t meshsets = 0;
     uint32_t materials = 0; /* a draw's list must be this long */
     uint32_t triangles = 0;
+#ifdef SA_3DS
+    /* mesh_view checked every immutable position component within +/-2^20.
+     * Manual or mutable views leave this false. Fills ARM's alignment gap. */
+    uint16_t bounded_points = 0;
+    /* Stored UVs lie strictly inside (-256,256), or are absent. Environment
+     * maps generate other UVs and do not inherit this proof. */
+    uint16_t bounded_uv = 0;
+#endif
     /* the mesh's own number among those its host made, which a host that
      * keeps a mesh's bytes for as long as the number lives gives it, else 0.
      * reuse matches draws by it */
@@ -65,6 +75,27 @@ constexpr uint32_t LENS_UNPAIRED_ROWS = 2;
 constexpr uint32_t LENS_ROWS = LENS_UNPAIRED_ROWS + SA_VIEWS + 1;
 constexpr uint32_t LENSES = (SA_VIEWS + 1) * LENS_ROWS;
 
+#ifdef SA_3DS
+/* the backend's resident area, a ring of size corners in GPU memory. upload
+ * writes count corners from slot, in a draw's own space, and returns false
+ * where it can't */
+/* a resident corner: the point in its draw's own space, its texture
+ * coordinate and its normal times LIT_NORMAL_SCALE, which the backend's
+ * shader lights by the palette. 28 bytes: the resident area shares the
+ * Old 3DS's linear memory with the textures */
+constexpr float LIT_NORMAL_SCALE = 16384.0F;
+struct LitCorner {
+    float at[3];
+    float uv[2];
+    int16_t normal[4]; /* the fourth pads to a word */
+};
+struct ResidentHost {
+    void *context = nullptr;
+    uint32_t size = 0;
+    bool (*upload)(void *context, uint32_t slot, const LitCorner *corners, uint32_t count) = nullptr;
+};
+#endif
+
 /* a triangle of the blend list. draw_z is its draw's depth and own_z is its
  * own, for finish()'s sort. the sort puts screen triangles over the rest,
  * ordered by own_z */
@@ -92,6 +123,14 @@ public:
     bool carries(uint32_t home, uint32_t index) const;
     void fog(const sa_fog &fog) { fog_ = fog; }
     void palettes(const uint32_t *words);
+    /* words whose key a host knows, as palettes_key gave it for the same
+     * words before, so no hash goes over them again */
+    void palettes(const uint32_t *words, uint64_t key)
+    {
+        palettes_ = words;
+        palettes_key_ = key;
+    }
+    uint64_t palettes_key() const { return palettes_key_; }
     /* keep each picture's placed draws, and give a draw that matches one of
      * the last picture's in all it reads that one's corners again, rather
      * than place and light its points anew. a host turns it on before its
@@ -128,8 +167,46 @@ public:
     uint32_t clear_color() const { return picture_.back[0]; }
     uint32_t triangle_count() const { return triangle_count_; }
     bool has_palettes() const { return palettes_ != nullptr; }
+    /* diagnostic identity and camera of the scene that the raster takes */
+    const sa_picture &picture() const { return picture_; }
+    const float *world_to_view() const { return look(); }
+#ifdef SA_3DS
+    /* keep an opaque palette draw's corners resident in host's area, in the
+     * draw's own space, and give the batches that name them and its matrix
+     * in place of placed corners. null turns it off */
+    void resident(const ResidentHost *host);
+    /* a resident batch's matrix, its object to world, 3 rows of 4 */
+    const float *resident_world(uint16_t index) const { return resident_worlds_[index].m; }
+    /* its light in its own space, and its palette, as light.w */
+    const float *resident_light(uint16_t index) const { return resident_worlds_[index].light; }
+    /* the draws given resident, the corners uploaded and the draws that went
+     * as placed corners as the area couldn't take them, since the last call */
+    /* the resident entries held, and the bytes their batches and the bake's
+     * lists take */
+    void resident_sizes(uint32_t &entries, uint32_t &bytes) const
+    {
+        size_t b = bake_vertices_.capacity() * sizeof(Vertex) +
+                   bake_lit_.capacity() * sizeof(LitCorner) +
+                   bake_points_.capacity() * 4 + bake_batches_.capacity() * sizeof(Batch);
+
+        for (const auto &e : residents_) {
+            b += sizeof e + e.second.batches.capacity() * sizeof(Batch) + 16;
+        }
+        entries = static_cast<uint32_t>(residents_.size());
+        bytes = static_cast<uint32_t>(b);
+    }
+    void resident_counts(uint64_t &draws, uint64_t &uploaded, uint64_t &refused)
+    {
+        draws = resident_draws_;
+        uploaded = resident_uploaded_;
+        refused = resident_refused_;
+        resident_draws_ = resident_uploaded_ = resident_refused_ = 0;
+    }
+#endif
 
 private:
+    void points_room(uint32_t points, bool intensity = false,
+                     bool normal = false, bool env = false);
     /* a view of the picture's, and what carries a draw under it into the
      * home's space. same is set where the views share a matrix or the home
      * has no inverse. a draw then goes as it is given. else carry is the
@@ -158,6 +235,52 @@ private:
     void lines(const sa_triangles &t, const sa_point *points,
                const State &state);
 
+    /* the vertices a picture's list takes at first: fewer go through it
+     * where the resident draws take most of a picture's corners. 0 takes
+     * START_VERTICES */
+    uint32_t start_vertices_ = 0;
+#ifdef SA_3DS
+    bool resident_draw(const sa_draw &d, const MeshView &mesh,
+                       const sa_material *materials, const uint32_t *textures,
+                       const sa_shade &shade, const float light[3]);
+    /* all a resident draw's corners read: its mesh, tint, materials,
+     * textures and shade. its light and palettes go to the shader with each
+     * draw, so light and palettes stay 0 */
+    struct ResidentKey {
+        uint64_t serial;
+        uint64_t materials;
+        uint64_t palettes;
+        int32_t light[3];
+        uint32_t tint;
+        uint32_t points;
+        uint32_t meshsets;
+        uint8_t shade[sizeof(sa_shade) - offsetof(sa_shade, ambient)];
+    };
+    struct ResidentEntry {
+        ResidentKey key;
+        uint64_t at; /* the ring's corner it starts at, ever rising */
+        uint32_t count;
+        std::vector<Batch> batches; /* first from the entry's start */
+    };
+    struct ResidentWorld {
+        float m[12];
+        float light[4];
+    };
+    const ResidentHost *resident_host_ = nullptr;
+    bool baking_ = false;
+    std::unordered_map<uint64_t, ResidentEntry> residents_;
+    std::vector<ResidentWorld> resident_worlds_;
+    uint64_t resident_at_ = 0; /* the ring's next corner, ever rising */
+    /* the earliest corner of an entry the open picture draws: no upload
+     * may pass over it */
+    uint64_t resident_used_from_ = UINT64_MAX;
+    uint64_t resident_last_from_ = UINT64_MAX;
+    std::vector<Vertex> bake_vertices_;
+    std::vector<uint32_t> bake_points_; /* each baked corner's point */
+    std::vector<LitCorner> bake_lit_;
+    std::vector<Batch> bake_batches_;
+    uint64_t resident_draws_ = 0, resident_uploaded_ = 0, resident_refused_ = 0;
+#endif
     uint32_t blend_ = SA_PC_BLEND_PIXEL;
     sa_picture picture_{};
     std::vector<Lens> lenses_; /* the picture's own, then those given */
@@ -173,9 +296,16 @@ private:
      * times over, and took a 3DS a third of its drawing */
     struct BlendKey {
         float z;
-        uint32_t at; /* the triangle's place in blend_list_, and its order */
-        bool screen;
+        /* The high bit records screen space. The remaining bits retain
+         * the triangle's index and stable tie order. Depth stays a float. */
+        uint32_t order;
+        BlendKey() = default;
+        BlendKey(float depth, uint32_t at, bool screen)
+            : z(depth), order(at | (screen ? 0x80000000U : 0)) {}
+        bool screen() const { return (order & 0x80000000U) != 0; }
+        uint32_t at() const { return order & 0x7fffffffU; }
     };
+    static_assert(sizeof(BlendKey) == 8, "a blend sort key is two words");
     std::vector<BlendKey> blend_keys_;
     /* a draw's points as placed() places and lights them. these keep their
      * room from draw to draw */

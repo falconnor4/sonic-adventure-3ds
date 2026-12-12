@@ -6,6 +6,7 @@
  * the scene a land's load gives, and the sound calls.
  * it needs no disc. the test calls sa_present_live as src/draw/model.c, SA1's
  * layer, does. it defines the light, palette and colors the layer defines */
+#include <errno.h>
 #include <kamui.h>
 #include <math.h>
 #include <ninja.h>
@@ -49,6 +50,7 @@ void present_draw(struct task *task, void (*draw)(struct task *task))
 int frame_later_draws;
 Uint32 port_sprites_sent, port_draws_sent;
 Int port_wide_cover;
+Float port_wide_anchor;
 Int present_record(enum present_kind kind, const void *what, Int count, Int a,
                    Float pri, Uint32 attr)
 {
@@ -222,6 +224,8 @@ sa_result sa_audio_stream(sa_engine *engine, uint32_t stream, const void *data,
     heard.streams++;
     return SA_OK;
 }
+/* the disc's own voices and text: the tests read no US release's */
+int native_voices_english, native_text_english;
 /* any name opens the bytes a test gave, or no file where it gave none */
 static const uint8_t *disc_bytes;
 static size_t disc_size;
@@ -442,19 +446,35 @@ static void reset(void)
     xmtrx[14] = 10.0F;
 }
 
+/* Reserve exactly the registers' addresses without replacing another mapping.
+ * macOS has no MAP_FIXED_NOREPLACE: an ordinary hint is safe, provided the
+ * returned address is checked before the test touches any register. */
+static int map_registers(uintptr_t address, size_t bytes)
+{
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_FIXED_NOREPLACE
+    flags |= MAP_FIXED_NOREPLACE;
+#endif
+    void *memory = mmap((void *)address, bytes, PROT_READ | PROT_WRITE,
+                        flags, -1, 0);
+    if (memory == MAP_FAILED) {
+        return 0;
+    }
+    if (memory != (void *)address) {
+        munmap(memory, bytes);
+        errno = EADDRNOTAVAIL;
+        return 0;
+    }
+    return 1;
+}
+
 static void setup(void)
 {
     /* njkm.c writes the store queue area, and QACR0 and QACR1 among the SH-4's
      * control registers. records.c reads the fog from the PVR's registers */
-    if (mmap((void *)0xe0000000UL, 0x4000000, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
-             0) == MAP_FAILED ||
-        mmap((void *)0xff000000UL, 0x10000, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
-             0) == MAP_FAILED ||
-        mmap((void *)0xa05f8000UL, 0x1000, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
-             0) == MAP_FAILED) {
+    if (!map_registers(0xe0000000UL, 0x4000000) ||
+        !map_registers(0xff000000UL, 0x10000) ||
+        !map_registers(0xa05f8000UL, 0x1000)) {
         perror("the test's registers");
         exit(2);
     }
@@ -1224,6 +1244,66 @@ static void palettes_among_draws(void)
           grayed.palettes > named.palettes);
     CHECK(named.words[0] == base && named.words[UNLIT] == 0);
     CHECK(grayed.words[0] == base && grayed.words[UNLIT] == gray);
+}
+
+/* A change to the next bank must wait until a specular draw needs it.
+ * A change to the current bank must still be recorded before the next draw.
+ * Exercise the transitions within one picture, not just at frame boundaries. */
+static void palette_dependencies(void)
+{
+    enum { NEXT_OFFSET = SA_PALETTE_ENTRIES * 2 + 255, BASE = 254 };
+    static Uint32 kept[sizeof sa1_live_colors / sizeof sa1_live_colors[0]];
+    static NJS_MATERIAL material;
+    static NJS_MESHSET set;
+    static NJS_MODEL model = {points, normals, 4, &set, &material,
+                             1, 1, {0, 0, 0}, 2};
+    const Uint32 *palette_before = sa1_live_palette;
+    const uint8_t *draws_at[4];
+    int draws = 0, between[3] = {0};
+    Uint32 next, base;
+
+    __wrap_frame_wait();
+    read_file();
+    while (record(SA_REC_DRAW, draws)) {
+        draws++;
+    }
+    memcpy(kept, sa1_live_colors, sizeof kept);
+    set = meshsets[0];
+    memset(&material, 0, sizeof material);
+    sa1_live_palette = sa1_live_colors;
+    reset();
+    draw_model(&model);
+    next = sa1_live_colors[NEXT_OFFSET] ^ 0x00123456;
+    sa1_live_colors[NEXT_OFFSET] = next;
+    draw_model(&model);
+    material.specular.color = 0x00010101;
+    draw_model(&model);
+    base = sa1_live_colors[BASE] ^ 0x00654321;
+    sa1_live_colors[BASE] = base;
+    draw_model(&model);
+    memcpy(sa1_live_colors, kept, sizeof kept);
+    sa1_live_palette = palette_before;
+    __wrap_frame_wait();
+    read_file();
+    for (int i = 0; i < 4; i++) {
+        draws_at[i] = record(SA_REC_DRAW, draws + i);
+        CHECK(draws_at[i]);
+    }
+    for (int i = 0; record(SA_CAP_PALETTES, i); i++) {
+        const uint8_t *at = record(SA_CAP_PALETTES, i);
+
+        for (int gap = 0; gap < 3; gap++) {
+            if (at > draws_at[gap] && at < draws_at[gap + 1]) {
+                Uint32 word;
+                size_t index = gap == 1 ? NEXT_OFFSET : BASE;
+
+                between[gap]++;
+                memcpy(&word, at + offsetof(sa_cap_palettes, words) + index * 4, 4);
+                CHECK(word == (gap == 1 ? next : base));
+            }
+        }
+    }
+    CHECK(between[0] == 0 && between[1] == 1 && between[2] == 1);
 }
 
 /* a full draw's shade takes Ninja's lights, recorded ahead of it. each light
@@ -2774,11 +2854,115 @@ static void names_at_the_bound(void)
     CHECK(end.draws == NAMES_MOST && end.lost == 1);
 }
 
+/* Visible-only capture preserves names after a hidden call and still gives
+ * an all-hidden picture its boundaries, without making unused resources. */
+static void filtered_draws(struct task *task)
+{
+    (void)task;
+    xmtrx[14] = -100.0F;
+    draw_model(&model);
+    xmtrx[14] = 10.0F;
+    draw_model(&model);
+    draw_model(&model);
+}
+
+static void visible_capture(void)
+{
+    static void *task[TASK_POINTERS];
+    static NJS_POINT3 hidden_points[4] = {
+        {-13, -13, 0}, {13, -13, 0}, {-13, 13, 0}, {13, 13, 0}};
+    static NJS_MODEL hidden;
+    sa_draw before[3], after[2];
+    sa_cap_end end;
+    int pictures, meshes, lists, draws;
+
+    __wrap_frame_wait();
+    read_file();
+    pictures = records_after(SA_CAP_PICTURE, SA_CAP_HEAD);
+    reset();
+    native_task_step((struct task *)task, filtered_draws);
+    __wrap_frame_wait();
+    native_capture_visible_only(1);
+    reset();
+    native_task_step((struct task *)task, filtered_draws);
+    __wrap_frame_wait();
+    read_file();
+    CHECK(draws_between(SA_CAP_PICTURE, pictures, SA_CAP_END, before, 3) == 3);
+    CHECK(draws_between(SA_CAP_PICTURE, pictures + 1, SA_CAP_END, after, 2) == 2);
+    CHECK(before[0].flags & SA_DRAW_OUT);
+    CHECK(before[1].nth == 1 && before[2].nth == 2);
+    CHECK(memcmp(&before[1], &after[0], sizeof after[0]) == 0);
+    CHECK(memcmp(&before[2], &after[1], sizeof after[1]) == 0);
+
+    meshes = records_after(SA_CAP_MESH, SA_CAP_HEAD);
+    lists = records_after(SA_CAP_MATERIALS, SA_CAP_HEAD);
+    draws = records_after(SA_REC_DRAW, SA_CAP_HEAD);
+    hidden = model;
+    hidden.points = hidden_points;
+    reset();
+    xmtrx[14] = -100.0F;
+    draw_model(&hidden);
+    __wrap_frame_wait();
+    read_file();
+    CHECK(records_after(SA_CAP_PICTURE, SA_CAP_HEAD) == pictures + 3);
+    CHECK(records_after(SA_CAP_MESH, SA_CAP_HEAD) == meshes);
+    CHECK(records_after(SA_CAP_MATERIALS, SA_CAP_HEAD) == lists);
+    CHECK(records_after(SA_REC_DRAW, SA_CAP_HEAD) == draws);
+    memcpy(&end, record(SA_CAP_END, records_after(SA_CAP_END, SA_CAP_HEAD) - 1), sizeof end);
+    CHECK(end.draws == 0 && end.lost == 0);
+    native_capture_visible_only(0);
+}
+
+/* Optional replay of retained mesh snapshots from the already-flushed prefix
+ * of this fixture's capture. Off/on runs must write exactly the same file. */
+static uint32_t retained_borrowed;
+
+static const uint8_t *retained_mesh(uint32_t mesh, uint32_t *bytes)
+{
+    static uint32_t *offsets;
+    static size_t slots, indexed;
+
+    *bytes = 0;
+    while (indexed + sizeof(sa_record_head) <= file_size) {
+        sa_record_head head;
+
+        memcpy(&head, file + indexed, sizeof head);
+        CHECK(head.size >= sizeof head && head.size <= file_size - indexed);
+        if (head.kind == SA_CAP_MESH) {
+            sa_cap_mesh m;
+
+            memcpy(&m, file + indexed, sizeof m);
+            if (m.mesh >= slots) {
+                size_t more = ((size_t)m.mesh + 1) * 2;
+
+                offsets = realloc(offsets, more * sizeof *offsets);
+                CHECK(offsets != NULL);
+                memset(offsets + slots, 0, (more - slots) * sizeof *offsets);
+                slots = more;
+            }
+            offsets[m.mesh] = (uint32_t)indexed;
+        }
+        indexed += head.size;
+    }
+    if (mesh >= slots || offsets[mesh] == 0) {
+        return NULL;
+    }
+    sa_record_head head;
+
+    memcpy(&head, file + offsets[mesh], sizeof head);
+    *bytes = head.size - sizeof(sa_cap_mesh);
+    retained_borrowed++;
+    return file + offsets[mesh] + sizeof(sa_cap_mesh);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
     path = argv[1];
     setup();
+    if (getenv("SA1_TEST_MESH_SNAPSHOTS")) {
+        native_capture_mesh_snapshots(retained_mesh);
+    }
     statics_found();
     native_capture_open(path);
     __wrap_frame_wait();
@@ -2799,6 +2983,7 @@ int main(int argc, char **argv)
     white_after_unlit();
     palette_versions();
     palettes_among_draws();
+    palette_dependencies();
     full_drawer();
     drawers_out();
     camera_cuts();
@@ -2814,5 +2999,9 @@ int main(int argc, char **argv)
     multi_unit();
     readout_band();
     names_at_the_bound();
+    visible_capture();
+    if (getenv("SA1_TEST_MESH_SNAPSHOTS")) {
+        CHECK(retained_borrowed != 0);
+    }
     return 0;
 }

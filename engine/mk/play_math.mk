@@ -87,3 +87,15 @@ engine-play-math: build/engine/tests/fast build/engine/tests/fast-console
 	$(Q)build/engine/tests/fast-console
 	@$(call status,numeric,fast.c gives math.c's bits$(comma) on each of the two answers)
 .PHONY: engine-play-math
+
+# Focused gate for the integer-only conversion; no other numeric sweeps.
+build/engine/tests/ftrc: engine/tests/ftrc.c $(PLAY_MATH_DEPS) $(ENGINE_CC) $(call play_math_fast,$(PLAY_MATH_HOST))
+build/engine/tests/ftrc-console: engine/tests/ftrc.c $(PLAY_MATH_DEPS) $(ENGINE_CC) $(call play_math_fast_console,$(PLAY_MATH_HOST))
+build/engine/tests/ftrc build/engine/tests/ftrc-console:
+	$(Q)mkdir -p $(@D)
+	$(Q)$(CC) $(ENGINE_CFLAGS) -O2 $(PLAY_MATH_INCLUDE) -o $@ engine/tests/ftrc.c $(filter %.o,$^) -lm
+engine-test-ftrc: build/engine/tests/ftrc build/engine/tests/ftrc-console
+	$(Q)build/engine/tests/ftrc
+	$(Q)build/engine/tests/ftrc-console
+engine-play-math: engine-test-ftrc
+.PHONY: engine-test-ftrc

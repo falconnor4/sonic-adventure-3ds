@@ -1,6 +1,7 @@
 #include "scene.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <algorithm>
@@ -17,10 +18,27 @@ namespace {
  * pictures hold a few thousand triangles, keeps room for far fewer */
 #ifdef SA_3DS
 constexpr uint32_t MOST_TRIANGLES = 1U << 15;
+/* the room a picture's lists take at first. the scene keeps two pictures'
+ * lists for its reuse, and room for MOST_TRIANGLES in each took 13 MB of an
+ * Old 3DS's 64. a picture that needs more grows them, up to MOST_TRIANGLES:
+ * none is refused for it. the stages' busiest pictures (Azahar, eight stages
+ * in motion) held at most 43269 vertices, Emerald Coast's, and 4994 blend
+ * triangles, Ice Cap's */
+constexpr uint32_t START_VERTICES = 1U << 16;
+constexpr uint32_t START_BLENDS = 1U << 13;
 #else
 constexpr uint32_t MOST_TRIANGLES = 1U << 19;
+constexpr uint32_t START_VERTICES = MOST_TRIANGLES * 3;
+constexpr uint32_t START_BLENDS = MOST_TRIANGLES;
 #endif
 constexpr uint32_t MOST_POINTS = 65536; /* a corner's index is 16 bits */
+/* the per-point work's room at first: a mesh of more points grows it, up to
+ * MOST_POINTS. room for MOST_POINTS from the start took 3.6 MB */
+#ifdef SA_3DS
+constexpr uint32_t START_POINTS = 4096;
+#else
+constexpr uint32_t START_POINTS = MOST_POINTS;
+#endif
 constexpr uint32_t WORDS =
     SA_PALETTES * SA_PALETTE_ENTRIES * 2 + SA_UNLIT_OFFSETS;
 
@@ -29,6 +47,25 @@ uint32_t rgba(uint32_t argb)
 {
     return ((argb >> 16) & 0xff) | (argb & 0xff00) | (argb & 0xff) << 16 |
            (argb & 0xff000000);
+}
+
+/* Ordinary palette meshsets gather prepared colors and stored UVs. A
+ * translucent material replaces only the base alpha before sorting. */
+template<bool Blended>
+void palette_triangle(Vertex *tri, const uint16_t *corners, const float *uv,
+                      const float *world, const uint32_t *base,
+                      const uint32_t *offset, uint32_t alpha = 0)
+{
+    for (int k = 0; k < 3; k++) {
+        uint32_t i = corners[k];
+        Vertex &out = tri[k];
+
+        memcpy(out.at, world + i * 3, sizeof out.at);
+        out.base = Blended ? alpha | (base[i] & 0xffffff) : base[i];
+        out.offset = offset[i];
+        out.uv[0] = uv != nullptr ? uv[k * 2] : 0.0F;
+        out.uv[1] = uv != nullptr ? uv[k * 2 + 1] : 0.0F;
+    }
 }
 
 /* append triangles of one state to list. they join the last batch where it
@@ -151,6 +188,9 @@ bool mesh_view(const void *bytes, uint32_t size, MeshView &view)
     view.sets = b + sets;
     view.count = head.points;
     view.meshsets = head.meshsets;
+#ifdef SA_3DS
+    view.bounded_uv = true;
+#endif
     at = sets;
     for (uint32_t i = 0; i < head.meshsets; i++) {
         sa_meshset set;
@@ -175,19 +215,68 @@ bool mesh_view(const void *bytes, uint32_t size, MeshView &view)
                 return false;
             }
         }
+#ifdef SA_3DS
+        if ((set.flags & SA_MESHSET_UV) && view.bounded_uv) {
+            const uint8_t *uv = b + next - uint64_t{set.corners} * 8;
+
+            for (uint32_t c = 0; c < set.corners * 2; c++) {
+                uint32_t bits;
+
+                memcpy(&bits, uv + c * 4, sizeof bits);
+                if ((bits & 0x7fffffffU) >= ((127U + 8U) << 23)) {
+                    view.bounded_uv = false;
+                    break;
+                }
+            }
+        }
+#endif
         view.triangles += set.corners / 3;
         if (set.material >= view.materials) {
             view.materials = set.material + 1U;
         }
         at = next;
     }
+#ifdef SA_3DS
+    view.bounded_points = true;
+    for (uint32_t i = 0; i < head.points * 3; i++) {
+        uint32_t bits;
+
+        memcpy(&bits, &view.points[i], sizeof bits);
+        if ((bits & 0x7fffffffU) > ((127U + 16U) << 23)) {
+            view.bounded_points = false;
+            break;
+        }
+    }
+#endif
     return head.materials >= view.materials;
+}
+
+/* room in the per-point work for a mesh of points points. the optional
+ * lists grow only for meshes that read them: a large palette-lit mesh need
+ * not also reserve normals, intensity and environment coordinates */
+void Scene::points_room(uint32_t points, bool intensity, bool normal, bool env)
+{
+    if (lit_.size() < points) {
+        world_.resize(size_t{points} * 3);
+        base_.resize(points);
+        offset_.resize(points);
+        lit_.resize(points);
+    }
+    if (intensity && intensity_.size() < points) {
+        intensity_.resize(points);
+    }
+    if (normal && normal_.size() < size_t{points} * 3) {
+        normal_.resize(size_t{points} * 3);
+    }
+    if (env && env_.size() < size_t{points} * 2) {
+        env_.resize(size_t{points} * 2);
+    }
 }
 
 void Scene::open(uint32_t blend)
 {
     blend_ = blend;
-    vertices_.reserve(MOST_TRIANGLES * 3);
+    vertices_.reserve(start_vertices_ != 0 ? start_vertices_ : START_VERTICES);
 #ifdef SA_3DS
     batches_.reserve(1U << 13);
 #else
@@ -196,26 +285,35 @@ void Scene::open(uint32_t blend)
     /* a picture takes at most its own view, a home, and one for each of
      * World's lenses_ */
     lenses_.reserve(2 + LENSES);
-    blend_list_.reserve(MOST_TRIANGLES);
-    blend_keys_.reserve(MOST_TRIANGLES);
-    world_.resize(MOST_POINTS * 3);
-    base_.resize(MOST_POINTS);
-    offset_.resize(MOST_POINTS);
-    env_.resize(MOST_POINTS * 2);
-    intensity_.resize(MOST_POINTS);
-    normal_.resize(MOST_POINTS * 3);
-    lit_.resize(MOST_POINTS);
+    blend_list_.reserve(START_BLENDS);
+    blend_keys_.reserve(START_BLENDS);
+    points_room(START_POINTS);
 }
 
 /* words into a 64-bit hash, 4 bytes at a time; bytes past the last whole
  * word go in alone */
 /* x's cell on a grid of steps a unit; one that is no number, or past the
  * grid's reach, its bits */
-static int32_t on_grid(float x, float steps)
+static int32_t on_grid(float x, float steps, bool nearest)
 {
     float scaled = x * steps;
 
     if (scaled > -1e9F && scaled < 1e9F) {
+#if defined(SA_3DS) && defined(__arm__)
+        /* The renderer normally uses nearest rounding. Only that mode is
+         * checked against newlib's round-and-unpack path: other modes keep
+         * the library's behavior, including its treatment of tiny values. */
+        if (nearest) {
+            float integral;
+            int32_t cell;
+
+            __asm__ volatile("vcvtr.s32.f32 %0, %1" : "=t"(integral) : "t"(scaled));
+            memcpy(&cell, &integral, sizeof cell);
+            return cell;
+        }
+#else
+        (void)nearest;
+#endif
         return static_cast<int32_t>(lrintf(scaled));
     }
     int32_t bits;
@@ -319,16 +417,23 @@ uint64_t Scene::key_of(const sa_draw &d, const MeshView &mesh,
     uint64_t h = 0xcbf29ce484222325ULL;
 
     int32_t grid[15];
+    bool nearest = false;
+#if defined(SA_3DS) && defined(__arm__)
+    uint32_t control;
+
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(control));
+    nearest = (control & (3U << 22)) == 0;
+#endif
 
     /* the matrix and the light on a grid, rather than as they are: the
      * capture gives a still model's matrix through the view's inverse, and
      * a moving camera leaves it some float's rounding off each picture.
      * replay holds a match to close() */
     for (int i = 0; i < 12; i++) {
-        grid[i] = on_grid(d.object_to_world[i], i % 4 == 3 ? 4.0F : 1024.0F);
+        grid[i] = on_grid(d.object_to_world[i], i % 4 == 3 ? 4.0F : 1024.0F, nearest);
     }
     for (int i = 0; i < 3; i++) {
-        grid[12 + i] = on_grid(shade.light[i], 1024.0F);
+        grid[12 + i] = on_grid(shade.light[i], 1024.0F, nearest);
     }
     h = hash_bytes(h, &mesh.serial, sizeof mesh.serial);
     h = hash_bytes(h, grid, sizeof grid);
@@ -391,13 +496,20 @@ bool Scene::replay(uint64_t key, const sa_draw &d, const sa_shade &shade)
     float draw_z = view_z(origin);
 
     now.blends = static_cast<uint32_t>(blend_list_.size());
-    for (uint32_t i = 0; i < was.blend_count; i++) {
-        BlendTriangle t = last_blend_list_[was.blends + i];
+    /* A placing's blend triangles are contiguous in the retained picture.
+     * Copy that span once, then refresh only the depths the current view
+     * changes. This avoids a temporary triangle and a vector append each. */
+    if (was.blend_count != 0) {
+        auto first = last_blend_list_.begin() + was.blends;
 
-        t.draw_z = draw_z;
-        t.own_z = (view_z(t.corners[0].at) + view_z(t.corners[1].at) + view_z(t.corners[2].at)) /
-                  3.0F;
-        blend_list_.push_back(t);
+        blend_list_.insert(blend_list_.end(), first, first + was.blend_count);
+        for (uint32_t i = 0; i < was.blend_count; i++) {
+            BlendTriangle &t = blend_list_[now.blends + i];
+
+            t.draw_z = draw_z;
+            t.own_z = (view_z(t.corners[0].at) + view_z(t.corners[1].at) + view_z(t.corners[2].at)) /
+                      3.0F;
+        }
     }
     triangle_count_ += was.triangles;
     reused_points_ += was.points;
@@ -408,6 +520,21 @@ bool Scene::replay(uint64_t key, const sa_draw &d, const sa_shade &shade)
 
 void Scene::begin(const sa_picture &picture)
 {
+#ifdef SA_3DS
+    resident_worlds_.clear();
+    /* the GPU may still read the last picture's entries until the backend
+     * waits for it, after this picture's uploads: they stay as the open
+     * picture's do */
+    resident_last_from_ = resident_used_from_;
+    resident_used_from_ = UINT64_MAX;
+    /* forget entries the ring has passed over, now and then */
+    if (resident_host_ != nullptr && residents_.size() > 4096) {
+        for (auto at = residents_.begin(); at != residents_.end();) {
+            at = resident_at_ > at->second.at + resident_host_->size ? residents_.erase(at)
+                                                                      : std::next(at);
+        }
+    }
+#endif
     if (reuse_) {
         /* the picture past keeps its draws for this one to take */
         std::swap(last_vertices_, vertices_);
@@ -418,9 +545,13 @@ void Scene::begin(const sa_picture &picture)
         runs_.clear();
         placings_.clear();
         keys_.clear();
-        if (vertices_.capacity() < MOST_TRIANGLES * 3) {
-            vertices_.reserve(MOST_TRIANGLES * 3);
-            blend_list_.reserve(MOST_TRIANGLES);
+        uint32_t start = start_vertices_ != 0 ? start_vertices_ : START_VERTICES;
+
+        if (vertices_.capacity() < start) {
+            vertices_.reserve(start);
+        }
+        if (blend_list_.capacity() < START_BLENDS) {
+            blend_list_.reserve(START_BLENDS);
         }
     }
     picture_ = picture;
@@ -590,6 +721,206 @@ void Scene::draw(const sa_draw &d, const MeshView &mesh,
            lights != nullptr ? &turned : nullptr);
 }
 
+#ifdef SA_3DS
+/* the resident draws take most of a picture's corners, so its own vertex
+ * lists start smaller: with them, Emerald Coast's busiest picture held 22194
+ * vertices with its blend list (Azahar's Old 3DS mode). a list still grows
+ * where a picture needs more */
+constexpr uint32_t RESIDENT_START_VERTICES = 1U << 15;
+
+void Scene::resident(const ResidentHost *host)
+{
+    resident_host_ = host;
+    start_vertices_ = host != nullptr ? RESIDENT_START_VERTICES : 0;
+    std::vector<Vertex>().swap(vertices_);
+    std::vector<Vertex>().swap(last_vertices_);
+    vertices_.reserve(start_vertices_ != 0 ? start_vertices_ : START_VERTICES);
+}
+
+/* an opaque palette draw's corners from the resident area: on a miss they
+ * are made once, as placed() makes them, but under the identity and with
+ * the light in the draw's own space, which gives the same palette colors.
+ * the draw then names them and its matrix. it returns false, and leaves the
+ * draw to placed(), where a meshset blends or takes an env map, or where the
+ * area can't hold the corners */
+bool Scene::resident_draw(const sa_draw &d, const MeshView &mesh,
+                          const sa_material *materials, const uint32_t *textures,
+                          const sa_shade &shade, const float light[3])
+{
+    const uint8_t *scan = mesh.sets;
+
+    for (uint32_t set = 0; set < mesh.meshsets; set++) {
+        sa_meshset head;
+
+        memcpy(&head, scan, sizeof head);
+        /* the shader gives each point its palette's color: a constant or
+         * white material's corners take others */
+        if (materials[head.material].flags &
+            (SA_MAT_BLEND | SA_MAT_CONSTANT | SA_MAT_WHITE)) {
+            return false;
+        }
+        scan += meshset_bytes(head);
+    }
+    if (resident_worlds_.size() >= UINT16_MAX || mesh.normals == nullptr) {
+        return false;
+    }
+    ResidentKey key;
+    bool nearest = false;
+#ifdef __arm__
+    uint32_t control;
+
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(control));
+    nearest = (control & (3U << 22)) == 0;
+#endif
+
+    memset(&key, 0, sizeof key);
+    key.serial = mesh.serial;
+    key.materials = hash_bytes(0xcbf29ce484222325ULL, materials,
+                               mesh.materials * sizeof *materials);
+    key.materials = hash_bytes(key.materials, textures, mesh.materials * sizeof *textures);
+    /* the corners hold no color: the light and the palettes go to the
+     * shader with each draw */
+    (void)nearest;
+    key.tint = d.tint;
+    key.points = mesh.count;
+    key.meshsets = mesh.meshsets;
+    memcpy(key.shade, &shade.ambient, sizeof key.shade);
+    uint64_t id = hash_bytes(0xcbf29ce484222325ULL, &key, sizeof key);
+    const uint32_t size = resident_host_->size;
+    auto found = residents_.find(id);
+    ResidentEntry *entry = nullptr;
+    /* an entry past half the ring's age goes again at its head, where it can:
+     * one drawn every picture would otherwise hold the ring's tail, and once
+     * the ring came round to it, no draw could upload again. where the
+     * upload can't go, the old one still serves */
+    ResidentEntry *aged = nullptr;
+
+    if (found != residents_.end() && memcmp(&found->second.key, &key, sizeof key) == 0 &&
+        resident_at_ <= found->second.at + size) {
+        if (resident_at_ <= found->second.at + size / 2) {
+            entry = &found->second;
+        } else {
+            aged = &found->second;
+        }
+    }
+    if (entry == nullptr) {
+        static const float identity[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        sa_draw there = d;
+        sa_shade lit = shade;
+        uint32_t triangles = triangle_count_;
+
+        memcpy(there.object_to_world, identity, sizeof identity);
+        memcpy(lit.light, light, sizeof lit.light);
+        bake_vertices_.clear();
+        bake_batches_.clear();
+        bake_points_.clear();
+        std::swap(vertices_, bake_vertices_);
+        std::swap(batches_, bake_batches_);
+        baking_ = true;
+        placed(there, mesh, materials, textures, lit, nullptr);
+        baking_ = false;
+        std::swap(vertices_, bake_vertices_);
+        std::swap(batches_, bake_batches_);
+        triangle_count_ = triangles;
+        uint32_t count = static_cast<uint32_t>(bake_vertices_.size());
+        uint64_t at = resident_at_;
+        uint32_t slot = static_cast<uint32_t>(at % size);
+
+        if (count == 0 || count > size) {
+            resident_refused_++;
+            if (aged == nullptr) {
+                return false;
+            }
+            entry = aged;
+            goto drawn;
+        }
+        if (slot + count > size) {
+            at += size - slot;
+            slot = 0;
+        }
+        /* an upload never passes over an entry the open picture draws, nor
+         * one the last picture drew, which the GPU may be reading */
+        uint64_t kept_from = std::min(resident_used_from_, resident_last_from_);
+
+        if (kept_from != UINT64_MAX && at + count > kept_from + size) {
+            resident_refused_++;
+            if (aged == nullptr) {
+                return false;
+            }
+            entry = aged;
+            goto drawn;
+        }
+        if (bake_points_.size() != count) {
+            resident_refused_++;
+            if (aged == nullptr) {
+                return false;
+            }
+            entry = aged;
+            goto drawn;
+        }
+        bake_lit_.resize(count);
+        for (uint32_t i = 0; i < count; i++) {
+            const Vertex &v = bake_vertices_[i];
+            const float *n = &mesh.normals[bake_points_[i] * 3];
+            LitCorner &out = bake_lit_[i];
+
+            memcpy(out.at, v.at, sizeof out.at);
+            memcpy(out.uv, v.uv, sizeof out.uv);
+            /* a normal past +/-2 or no number, which 16 bits can't hold
+             * as the shader reads them, leaves the draw to placed() */
+            for (int k = 0; k < 3; k++) {
+                if (!(fabsf(n[k]) < 1.999F)) {
+                    resident_refused_++;
+                    if (aged == nullptr) {
+                        return false;
+                    }
+                    entry = aged;
+                    goto drawn;
+                }
+                out.normal[k] = static_cast<int16_t>(lrintf(n[k] * LIT_NORMAL_SCALE));
+            }
+            out.normal[3] = 0;
+        }
+        if (!resident_host_->upload(resident_host_->context, slot, bake_lit_.data(), count)) {
+            resident_refused_++;
+            if (aged == nullptr) {
+                return false;
+            }
+            entry = aged;
+            goto drawn;
+        }
+        resident_at_ = at + count;
+        resident_uploaded_ += count;
+        ResidentEntry &made = residents_[id];
+
+        made.key = key;
+        made.at = at;
+        made.count = count;
+        made.batches = bake_batches_;
+        entry = &made;
+    }
+drawn:
+    ResidentWorld world;
+    uint32_t slot = static_cast<uint32_t>(entry->at % size);
+
+    memcpy(world.m, d.object_to_world, sizeof world.m);
+    memcpy(world.light, light, 3 * sizeof(float));
+    world.light[3] = static_cast<float>(shade.palette & 7);
+    resident_worlds_.push_back(world);
+    for (const Batch &made : entry->batches) {
+        Batch out = made;
+
+        out.state.flags |= BATCH_RESIDENT;
+        out.state.reserved = static_cast<uint16_t>(resident_worlds_.size() - 1);
+        out.first = slot + made.first;
+        batches_.push_back(out);
+    }
+    resident_used_from_ = std::min(resident_used_from_, entry->at);
+    resident_draws_++;
+    return true;
+}
+#endif
+
 void Scene::placed(const sa_draw &d, const MeshView &mesh,
                    const sa_material *materials, const uint32_t *textures,
                    const sa_shade &shade, const sa_lights *lights)
@@ -604,6 +935,17 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         light[k] = w[k] * shade.light[0] + w[4 + k] * shade.light[1] +
                    w[8 + k] * shade.light[2];
     }
+#ifdef SA_3DS
+    /* Each row has three products at most 2^16 * 2^4, plus a translation
+     * at most 2^22: 7 * 2^20 at most, short of 2^23 even with float
+     * rounding. Less a camera within +/-2^23 (backend.cpp), a corner stays
+     * short of the 2^24 the GPU's guard takes. Replayed runs retain the
+     * proof for the vertices they actually reuse. */
+    bool bounded_world = mesh.bounded_points;
+    for (int i = 0; i < 12 && bounded_world; i++) {
+        bounded_world = fabsf(w[i]) <= (i % 4 == 3 ? 0x1p22F : 0x1p4F);
+    }
+#endif
     uint32_t points = mesh.count;
     bool specular = (materials[0].flags & SA_MAT_SPECULAR) != 0;
     uint32_t pal = shade.palette & 7;
@@ -616,6 +958,7 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
      * world where lights light it, and the env map's uv where a material
      * takes it. a point leaves the rest unworked, which no corner reads */
     bool want_palette = shade.mode == SA_SHADE_PALETTE;
+    uint32_t tint = want_palette ? rgba(d.tint) : d.tint;
     bool want_intensity = shade.mode != SA_SHADE_PALETTE && shade.mode != SA_SHADE_LIGHTS;
     bool want_normal = shade.mode == SA_SHADE_LIGHTS && lights != nullptr;
     bool want_env = false;
@@ -630,10 +973,22 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
             scan += meshset_bytes(head);
         }
     }
+#ifdef SA_3DS
+    /* an opaque palette draw goes resident, its colors made by the shader
+     * from its light, whichever way it turns, and an env map's uv too */
+    if (resident_host_ != nullptr && !baking_ && want_palette &&
+        mesh.serial != 0 &&
+        resident_draw(d, mesh, materials, textures, shade, light)) {
+        return;
+    }
+    bool baking = baking_;
+#else
+    bool baking = false;
+#endif
     uint64_t key = 0;
     Placing placing{};
 
-    if (reuse_ && mesh.serial != 0) {
+    if (reuse_ && !baking && mesh.serial != 0) {
         key = key_of(d, mesh, materials, textures, shade, lights, want_env);
         if (replay(key, d, shade)) {
             return;
@@ -647,6 +1002,7 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         placing.points = points;
     }
     worked_points_ += points;
+    points_room(points, want_intensity, want_normal, want_env);
 
     for (uint32_t i = 0; i < points; i++) {
         const float *p = &mesh.points[i * 3];
@@ -659,8 +1015,12 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         if (mesh.normals == nullptr) {
             base_[i] = 0xffffffff;
             offset_[i] = 0;
-            intensity_[i] = 1.0F;
-            normal_[i * 3] = normal_[i * 3 + 1] = normal_[i * 3 + 2] = 0.0F;
+            if (want_intensity) {
+                intensity_[i] = 1.0F;
+            }
+            if (want_normal) {
+                normal_[i * 3] = normal_[i * 3 + 1] = normal_[i * 3 + 2] = 0.0F;
+            }
             continue;
         }
         const float *n = &mesh.normals[i * 3];
@@ -676,10 +1036,13 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                             ? (scaled < 255.0F ? static_cast<int>(scaled) : 255)
                             : 0;
             uint32_t at = offsets + entry * 2;
+            /* Palette colors are material-independent until corners are
+             * gathered. Convert them once per point to the raster's RGBA,
+             * rather than once for each corner that names the point. */
             base_[i] = words != nullptr
-                           ? words[pal * SA_PALETTE_ENTRIES * 2 + entry * 2]
+                           ? rgba(words[pal * SA_PALETTE_ENTRIES * 2 + entry * 2])
                            : 0;
-            offset_[i] = words != nullptr && at < WORDS ? words[at] : 0;
+            offset_[i] = words != nullptr && at < WORDS ? rgba(words[at]) : 0;
         }
         if (!want_normal && !want_env) {
             continue;
@@ -688,7 +1051,9 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         float wn[3];
         for (int j = 0; j < 3; j++) {
             wn[j] = w[j * 4] * n[0] + w[j * 4 + 1] * n[1] + w[j * 4 + 2] * n[2];
-            normal_[i * 3 + j] = wn[j];
+            if (want_normal) {
+                normal_[i * 3 + j] = wn[j];
+            }
         }
         if (want_env) {
             float vx = v[0] * wn[0] + v[1] * wn[1] + v[2] * wn[2];
@@ -728,6 +1093,18 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                       (blended ? 0 : BATCH_OPAQUE) |
                       (shade.mode == SA_SHADE_LIGHTS ? BATCH_NEAR : 0) |
                       static_cast<uint32_t>(shade.fog & 3) << BATCH_FOG_SHIFT;
+#ifdef SA_3DS
+        if (bounded_world) {
+            state.flags |= BATCH_BOUNDED_WORLD;
+        }
+        if (mesh.bounded_uv && !(mat.flags & SA_MAT_ENV)) {
+            state.flags |= BATCH_BOUNDED_UV;
+        }
+        /* a resident env meshset's batch, which the shader maps */
+        if (baking_ && (mat.flags & SA_MAT_ENV)) {
+            state.flags |= BATCH_ENV;
+        }
+#endif
         state.texture = tex;
         state.sample = sample_of(mat.filter, mat.mip_bias) |
                        (mat.flags & SA_MAT_CLAMP_U ? SAMPLE_CLAMP_U : 0) |
@@ -741,7 +1118,8 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
         state.depth_write = shade.flags & SA_SHADE_NO_DEPTH_WRITE ? 0 : 1;
         state.cull = mat.flags & SA_MAT_CULL ? 1 : 0;
         uint32_t alpha = static_cast<uint32_t>(mat.alpha) << 24;
-        Vertex tri[3];
+        bool palette_plain = want_palette && !white &&
+                             !(mat.flags & (SA_MAT_CONSTANT | SA_MAT_UNLIT | SA_MAT_ENV));
 
         /* an opaque meshset's triangles share its state, so they join one
          * batch as add would join them a triangle at a time: the last batch
@@ -758,80 +1136,111 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
             batches_.push_back(fresh);
         }
         uint32_t run_first = static_cast<uint32_t>(vertices_.size());
+        const uint32_t corner_count = head.corners - head.corners % 3;
 
+        /* Make each meshset's whole span before gathering its corners.
+         * Blended corners go directly into the sort's triangle records;
+         * opaque corners already have their final output order. */
+        uint32_t blend_first = static_cast<uint32_t>(blend_list_.size());
+        if (blended) {
+            blend_list_.resize(blend_list_.size() + corner_count / 3);
+        } else {
+            vertices_.resize(vertices_.size() + corner_count);
+        }
         for (uint32_t c = 0; c + 2 < head.corners; c += 3) {
-            for (int k = 0; k < 3; k++) {
-                uint32_t i = corners[c + k];
-                Vertex &out = tri[k];
-                uint32_t b = base_[i];
-                uint32_t o = offset_[i];
+            Vertex *tri = blended ? blend_list_[blend_first + c / 3].corners
+                                  : vertices_.data() + run_first + c;
 
-                memcpy(out.at, &world_[i * 3], sizeof out.at);
-                if (shade.mode == SA_SHADE_LIGHTS) {
-                    /* a point is lit once for each material, as
-                     * njModel.c's lit_key keeps it. a draw with no lights
-                     * and an unlit material take the material's color */
-                    if (lights == nullptr || (mat.flags & SA_MAT_UNLIT)) {
+            if (palette_plain) {
+                if (blended) {
+                    palette_triangle<true>(tri, corners + c,
+                                           uv != nullptr ? uv + c * 2 : nullptr,
+                                           world_.data(), base_.data(), offset_.data(), alpha);
+                } else {
+                    palette_triangle<false>(tri, corners + c,
+                                            uv != nullptr ? uv + c * 2 : nullptr,
+                                            world_.data(), base_.data(), offset_.data());
+                }
+            } else {
+                for (int k = 0; k < 3; k++) {
+                    uint32_t i = corners[c + k];
+                    Vertex &out = tri[k];
+                    uint32_t b = base_[i];
+                    uint32_t o = offset_[i];
+
+                    memcpy(out.at, &world_[i * 3], sizeof out.at);
+                    if (shade.mode == SA_SHADE_LIGHTS) {
+                        /* a point is lit once for each material, as
+                         * njModel.c's lit_key keeps it. a draw with no lights
+                         * and an unlit material take the material's color */
+                        if (lights == nullptr || (mat.flags & SA_MAT_UNLIT)) {
+                            b = mat.diffuse;
+                            o = 0;
+                        } else {
+                            if (lit_[i] != head.material + 1U) {
+                                ninja_lit(*lights, mat, &world_[i * 3],
+                                          &normal_[i * 3], base_[i], offset_[i]);
+                                lit_[i] = head.material + 1U;
+                            }
+                            b = base_[i];
+                            o = offset_[i];
+                        }
+                    } else if (shade.mode == SA_SHADE_LINEAR &&
+                               (mat.flags & SA_MAT_UNLIT)) {
                         b = mat.diffuse;
                         o = 0;
-                    } else {
-                        if (lit_[i] != head.material + 1U) {
-                            ninja_lit(*lights, mat, &world_[i * 3],
-                                      &normal_[i * 3], base_[i], offset_[i]);
-                            lit_[i] = head.material + 1U;
-                        }
-                        b = base_[i];
-                        o = offset_[i];
+                    } else if (shade.mode != SA_SHADE_PALETTE) {
+                        b = ninja_scaled(mat.diffuse, intensity_[i]);
+                        o = 0;
+                    } else if (mat.flags & SA_MAT_CONSTANT) {
+                        b = alpha | (tint & 0xffffff);
+                    } else if (blended && ((mat.flags & SA_MAT_UNLIT) || white)) {
+                        b = alpha | 0xffffff;
+                    } else if (blended) {
+                        b = alpha | (b & 0xffffff);
+                    } else if (white) {
+                        b |= 0xffffff;
                     }
-                } else if (shade.mode == SA_SHADE_LINEAR &&
-                           (mat.flags & SA_MAT_UNLIT)) {
-                    b = mat.diffuse;
-                    o = 0;
-                } else if (shade.mode != SA_SHADE_PALETTE) {
-                    b = ninja_scaled(mat.diffuse, intensity_[i]);
-                    o = 0;
-                } else if (mat.flags & SA_MAT_CONSTANT) {
-                    b = alpha | (d.tint & 0xffffff);
-                } else if (blended && ((mat.flags & SA_MAT_UNLIT) || white)) {
-                    b = alpha | 0xffffff;
-                } else if (blended) {
-                    b = alpha | (b & 0xffffff);
-                } else if (white) {
-                    b |= 0xffffff;
-                }
-                if (shade.mode == SA_SHADE_PALETTE &&
-                    (mat.flags & SA_MAT_UNLIT) &&
-                    (mat.flags & SA_MAT_TEXTURE)) {
-                    uint32_t word = SA_PALETTES * SA_PALETTE_ENTRIES * 2 + i;
-                    o = word < WORDS ? words[word] : 0;
-                }
-                out.base = rgba(b);
-                out.offset = rgba(o);
-                if (mat.flags & SA_MAT_ENV) {
-                    out.uv[0] = env_[i * 2];
-                    out.uv[1] = env_[i * 2 + 1];
-                } else if (uv != nullptr) {
-                    out.uv[0] = uv[(c + k) * 2];
-                    out.uv[1] = uv[(c + k) * 2 + 1];
-                } else {
-                    out.uv[0] = 0.0F;
-                    out.uv[1] = 0.0F;
+                    if (shade.mode == SA_SHADE_PALETTE &&
+                        (mat.flags & SA_MAT_UNLIT) &&
+                        (mat.flags & SA_MAT_TEXTURE)) {
+                        uint32_t word = SA_PALETTES * SA_PALETTE_ENTRIES * 2 + i;
+                        o = word < WORDS ? rgba(words[word]) : 0;
+                    }
+                    out.base = want_palette ? b : rgba(b);
+                    out.offset = want_palette ? o : rgba(o);
+                    if (mat.flags & SA_MAT_ENV) {
+                        out.uv[0] = env_[i * 2];
+                        out.uv[1] = env_[i * 2 + 1];
+                    } else if (uv != nullptr) {
+                        out.uv[0] = uv[(c + k) * 2];
+                        out.uv[1] = uv[(c + k) * 2 + 1];
+                    } else {
+                        out.uv[0] = 0.0F;
+                        out.uv[1] = 0.0F;
+                    }
                 }
             }
+#ifdef SA_3DS
+            if (baking_ && !blended) {
+                bake_points_.push_back(corners[c]);
+                bake_points_.push_back(corners[c + 1]);
+                bake_points_.push_back(corners[c + 2]);
+            }
+#endif
             if (blended) {
-                BlendTriangle t{state,
-                                {tri[0], tri[1], tri[2]},
-                                draw_z,
-                                (view_z(tri[0].at) + view_z(tri[1].at) +
-                                 view_z(tri[2].at)) /
-                                    3.0F,
-                                false};
-                blend_list_.push_back(t);
-            } else {
-                vertices_.insert(vertices_.end(), tri, tri + 3);
-                batches_.back().count += 3;
+                BlendTriangle &t = blend_list_[blend_first + c / 3];
+
+                t.state = state;
+                t.draw_z = draw_z;
+                t.own_z = (view_z(tri[0].at) + view_z(tri[1].at) +
+                           view_z(tri[2].at)) / 3.0F;
+                t.screen = false;
             }
             triangle_count_++;
+        }
+        if (!blended && corner_count != 0) {
+            batches_.back().count += corner_count;
         }
         if (key != 0 && !blended && vertices_.size() > run_first) {
             runs_.push_back(Run{state, run_first,
@@ -1147,8 +1556,35 @@ void Scene::lines(const sa_triangles &t, const sa_point *points,
     }
 }
 
+#ifdef SA_3DS
+/* the most a picture held, for sizing the scene's lists: vertices before
+ * and after the blend list joins them, blend triangles, batches and
+ * triangles (engine/3ds/main.c's report reads and clears them) */
+extern "C" uint32_t sa3ds_scene_peaks[5];
+uint32_t sa3ds_scene_peaks[5];
+static void peak(uint32_t i, size_t n)
+{
+    if (n > sa3ds_scene_peaks[i]) {
+        sa3ds_scene_peaks[i] = static_cast<uint32_t>(n);
+    }
+}
+#endif
+
 void Scene::finish()
 {
+#ifdef SA_3DS
+    peak(0, vertices_.size());
+    peak(2, blend_list_.size());
+    peak(4, triangle_count_);
+    struct After {
+        Scene &s;
+        ~After()
+        {
+            peak(1, s.vertices_.size());
+            peak(3, s.batches_.size());
+        }
+    } after{*this};
+#endif
     /* the PowerVR's lists in order: opaque, then blend. a host's sort goes
      * from the farthest, and keeps the draws' order in a tie */
     if (blend_ == SA_PC_BLEND_PIXEL) {
@@ -1167,6 +1603,8 @@ void Scene::finish()
      * another by its draw's or its own as the blend says, or keeps its
      * place. a tie keeps the draws' order, the triangle's place deciding, as
      * a stable sort of the triangles does */
+    static_assert(MOST_TRIANGLES < 0x80000000U,
+                  "a blend key needs a bit beyond the triangle index");
     blend_keys_.resize(blend_list_.size());
     for (uint32_t i = 0; i < blend_list_.size(); i++) {
         const BlendTriangle &t = blend_list_[i];
@@ -1177,8 +1615,8 @@ void Scene::finish()
     }
     std::sort(blend_keys_.begin(), blend_keys_.end(),
               [](const BlendKey &a, const BlendKey &b) {
-                  if (a.screen != b.screen) {
-                      return b.screen;
+                  if (a.screen() != b.screen()) {
+                      return b.screen();
                   }
                   if (a.z > b.z) {
                       return true;
@@ -1186,10 +1624,10 @@ void Scene::finish()
                   if (b.z > a.z) {
                       return false;
                   }
-                  return a.at < b.at;
+                  return a.order < b.order;
               });
     for (const BlendKey &k : blend_keys_) {
-        const BlendTriangle &t = blend_list_[k.at];
+        const BlendTriangle &t = blend_list_[k.at()];
 
         add(vertices_, batches_, t.state, t.corners, 3);
     }

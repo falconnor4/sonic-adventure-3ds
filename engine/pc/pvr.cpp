@@ -20,6 +20,21 @@ constexpr size_t MOST_READ = 2;
 constexpr size_t MOST_READ = 8;
 #endif
 
+/* archive entries arrive together. the last path handles their usual
+ * case, and an earlier path stays reusable without borrowing its storage */
+uint32_t intern_path(std::vector<std::string> &paths, const std::string &path)
+{
+    if (!paths.empty() && paths.back() == path) {
+        return static_cast<uint32_t>(paths.size() - 1);
+    }
+    auto found = std::find(paths.begin(), paths.end(), path);
+    if (found != paths.end()) {
+        return static_cast<uint32_t>(found - paths.begin());
+    }
+    paths.push_back(path);
+    return static_cast<uint32_t>(paths.size() - 1);
+}
+
 /* the PVR header's pixel formats and data layouts */
 enum { ARGB1555 = 0, RGB565 = 1, ARGB4444 = 2, YUV422 = 3 };
 enum {
@@ -374,7 +389,7 @@ void Textures::add(const std::string &path, bool compressed,
             if (gbix == 0 && n < indices.size()) {
                 gbix = indices[n];
             }
-            places_.push_back({path, compressed,
+            places_.push_back({intern_path(paths_, path), compressed,
                                n < names.size() ? names[n] : "", gbix, at,
                                file});
             n++;
@@ -466,7 +481,7 @@ bool Textures::write_index(const std::string &path) const
     put_word(out, INDEX_MAGIC);
     put_word(out, static_cast<uint32_t>(places_.size()));
     for (const PvrPlace &p : places_) {
-        put_string(out, p.path);
+        put_string(out, file_path(p));
         put_string(out, p.name);
         put_word(out, p.compressed ? 1 : 0);
         put_word(out, p.global_index);
@@ -480,6 +495,8 @@ bool Textures::read_index(const std::string &path)
 {
     FILE *in = fopen(path.c_str(), "rb");
     std::vector<PvrPlace> places;
+    std::vector<std::string> paths;
+    std::string archive_path;
     uint32_t magic = 0, count = 0;
     bool ok = in != nullptr && get_word(in, magic) && magic == INDEX_MAGIC &&
               get_word(in, count);
@@ -488,17 +505,25 @@ bool Textures::read_index(const std::string &path)
         PvrPlace p;
         uint32_t compressed = 0;
 
-        ok = get_string(in, p.path) && get_string(in, p.name) &&
+        ok = get_string(in, archive_path) && get_string(in, p.name) &&
              get_word(in, compressed) && get_word(in, p.global_index) &&
              get_word(in, p.at) && get_word(in, p.file);
-        p.compressed = compressed != 0;
-        places.push_back(std::move(p));
+        if (ok) {
+            p.compressed = compressed != 0;
+            p.path_index = intern_path(paths, archive_path);
+            places.push_back(std::move(p));
+        }
     }
     if (in != nullptr) {
         fclose(in);
     }
     if (ok) {
         places_ = std::move(places);
+        paths_ = std::move(paths);
+        indexed_ = 0;
+        by_index_.clear();
+        by_name_.clear();
+        read_.clear();
     }
     return ok;
 }
@@ -507,26 +532,39 @@ int Textures::find(uint32_t global_index, const std::string &name,
                    uint32_t file) const
 {
     if (indexed_ != places_.size()) {
-        by_index_.clear();
-        by_name_.clear();
+        by_index_.resize(places_.size());
+        by_name_.resize(places_.size());
         for (uint32_t i = 0; i < places_.size(); i++) {
-            by_index_[places_[i].global_index].push_back(i);
-            by_name_[places_[i].name].push_back(i);
+            by_index_[i] = by_name_[i] = i;
         }
+        std::stable_sort(by_index_.begin(), by_index_.end(), [this](uint32_t a, uint32_t b) {
+            return places_[a].global_index < places_[b].global_index;
+        });
+        std::stable_sort(by_name_.begin(), by_name_.end(), [this](uint32_t a, uint32_t b) {
+            return places_[a].name < places_[b].name;
+        });
         indexed_ = places_.size();
     }
-    static const std::vector<uint32_t> none;
-    auto named = by_name_.find(name);
-    const std::vector<uint32_t> &with_name = named == by_name_.end() ? none : named->second;
-    auto indexed = by_index_.find(global_index);
-    const std::vector<uint32_t> &with_index =
-        global_index == 0 ? with_name : indexed == by_index_.end() ? none : indexed->second;
+    /* the places of the name, and of the index, each in places_'s order */
+    using Range = std::pair<std::vector<uint32_t>::const_iterator,
+                            std::vector<uint32_t>::const_iterator>;
+    Range with_name{
+        std::lower_bound(by_name_.cbegin(), by_name_.cend(), name,
+                         [this](uint32_t at, const std::string &key) { return places_[at].name < key; }),
+        std::upper_bound(by_name_.cbegin(), by_name_.cend(), name,
+                         [this](const std::string &key, uint32_t at) { return key < places_[at].name; })};
+    Range indexed{
+        std::lower_bound(by_index_.cbegin(), by_index_.cend(), global_index,
+                         [this](uint32_t at, uint32_t key) { return places_[at].global_index < key; }),
+        std::upper_bound(by_index_.cbegin(), by_index_.cend(), global_index,
+                         [this](uint32_t key, uint32_t at) { return key < places_[at].global_index; })};
+    auto with_index = global_index == 0 ? with_name : indexed;
     const PvrPlace *found = nullptr;
 
     /* the places of the index, or of the name where the index is 0, in
      * order: the first, or the first whose name is the name too */
-    for (uint32_t i : with_index) {
-        const PvrPlace &place = places_[i];
+    for (auto at = with_index.first; at != with_index.second; ++at) {
+        const PvrPlace &place = places_[*at];
 
         if (file != 0 && place.file != file) {
             continue;
@@ -537,8 +575,8 @@ int Textures::find(uint32_t global_index, const std::string &name,
     }
     /* where the index finds none, as for an index a texlist gave a lone PVR,
      * the name decides */
-    for (uint32_t i : with_name) {
-        const PvrPlace &place = places_[i];
+    for (auto at = with_name.first; at != with_name.second; ++at) {
+        const PvrPlace &place = places_[*at];
 
         if (found == nullptr && !name.empty() && (file == 0 || place.file == file)) {
             found = &place;
@@ -564,30 +602,31 @@ bool Textures::load(const Disc &disc, uint32_t global_index,
         if (file == 0) {
             why = "no PVM holds " + texture;
         } else if (named != places_.end()) {
-            why = named->path + " doesn't hold " + texture;
+            why = file_path(*named) + " doesn't hold " + texture;
         } else {
             why = "no indexed file has the name id " + std::to_string(file) +
                   ", named for " + texture;
         }
         return false;
     }
+    const std::string &path = file_path(*found);
     auto read =
         std::find_if(read_.begin(), read_.end(),
-                     [found](const auto &r) { return r.first == found->path; });
+                     [&path](const auto &r) { return r.first == path; });
 
     if (read == read_.end()) {
         std::vector<uint8_t> bytes;
         std::vector<uint8_t> plain;
 
-        if (!disc.read(found->path, bytes) ||
+        if (!disc.read(path, bytes) ||
             (found->compressed && !prs_decode(bytes, plain))) {
-            why = "can't read " + found->path;
+            why = "can't read " + path;
             return false;
         }
         if (read_.size() == MOST_READ) {
             read_.pop_back();
         }
-        read_.emplace_back(found->path, found->compressed ? std::move(plain)
+        read_.emplace_back(path, found->compressed ? std::move(plain)
                                                           : std::move(bytes));
         read = read_.end() - 1;
     }

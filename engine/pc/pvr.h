@@ -26,7 +26,7 @@ struct Image {
  * from PRS where compressed. a global_index of 0 is none. file is path's
  * name id, as pvr_file_id gives it */
 struct PvrPlace {
-    std::string path;
+    uint32_t path_index = 0;
     bool compressed = false;
     std::string name;
     uint32_t global_index = 0;
@@ -62,20 +62,29 @@ public:
      * places(), or -1 where none has it */
     int find(uint32_t global_index, const std::string &name, uint32_t file) const;
     const std::vector<PvrPlace> &places() const { return places_; }
+    const std::string &file_path(const PvrPlace &place) const
+    {
+        return paths_[place.path_index];
+    }
     /* the index as a file, which read_index takes back: a console that
      * reads its disc slowly takes the index a host made of the same disc,
      * as the 3DS does from its RomFS. each returns false where the file
-     * can't be written or read, and read_index then keeps no place */
+     * can't be written or read; a failed read leaves the current index intact */
     bool write_index(const std::string &path) const;
     bool read_index(const std::string &path);
 
 private:
     std::vector<PvrPlace> places_;
+    /* one owning path per archive, rather than one string per texture */
+    std::vector<std::string> paths_;
     /* each global index's places and each name's, in places_'s order, made
      * at the first find after the places change: find takes them in place of
      * a walk of every place, which cost a 3DS some 1.5 ms a texture */
-    mutable std::unordered_map<uint32_t, std::vector<uint32_t>> by_index_;
-    mutable std::unordered_map<std::string, std::vector<uint32_t>> by_name_;
+    /* as the places' numbers, ordered by global index and by name, each
+     * keeping places_'s order among equals: two maps of vectors took a 3DS
+     * 2.2 MB of heap for the disc's 15878 places, and these take 127 KB */
+    mutable std::vector<uint32_t> by_index_;
+    mutable std::vector<uint32_t> by_name_;
     mutable size_t indexed_ = 0;
     /* the files last used, decompressed and the latest first, up to
      * pvr.cpp's MOST_READ. a PVM's textures load one by one, and a

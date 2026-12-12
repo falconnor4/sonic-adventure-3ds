@@ -704,6 +704,7 @@ void Sound::silence()
     for (Voice &v : voices_) {
         v.on = false;
     }
+    active_voice_count_ = 0;
     for (uint32_t i = 0; i < STREAMS; i++) {
         streams_[i].playing = false;
         wait_[i] = 0;
@@ -857,6 +858,26 @@ void Sound::gains(Voice &v) const
     v.send = static_cast<float>(send_gain(v.send_level));
 }
 
+/* Keep the same slot order as the full-array render loop. Stealing an on
+ * voice replaces its contents without adding its slot a second time. */
+void Sound::activate_voice(Voice &voice)
+{
+    static_assert(VOICES <= 256, "voice indices fit in one byte");
+    uint32_t index = static_cast<uint32_t>(&voice - voices_);
+    uint32_t at = 0;
+
+    while (at < active_voice_count_ && active_voices_[at] < index) {
+        at++;
+    }
+    if (at < active_voice_count_ && active_voices_[at] == index) {
+        return;
+    }
+    memmove(active_voices_ + at + 1, active_voices_ + at,
+            active_voice_count_ - at);
+    active_voices_[at] = static_cast<uint8_t>(index);
+    active_voice_count_++;
+}
+
 /* a voice that is free, or else the oldest released, or else the oldest */
 Voice *Sound::take_voice()
 {
@@ -988,6 +1009,7 @@ void Sound::note_on(uint32_t port, uint32_t channel, uint32_t key,
             v.damping = damping(r28 & 31);
             v.filter_at = -1;
             gains(v);
+            activate_voice(v);
             played = true;
             break;
         }
@@ -1635,12 +1657,19 @@ void Sound::render(int16_t *out, uint32_t frames)
                 sequence_frame(port);
             }
         }
-        for (Voice &v : voices_) {
-            if (v.on) {
-                voice_frame(v, left, right);
+        for (uint32_t i = 0; i < active_voice_count_;) {
+            Voice &v = voices_[active_voices_[i]];
+
+            voice_frame(v, left, right);
 #ifdef SA_3DS
-                sa3ds_mix_voices++;
+            sa3ds_mix_voices++;
 #endif
+            if (v.on) {
+                i++;
+            } else {
+                active_voice_count_--;
+                memmove(active_voices_ + i, active_voices_ + i + 1,
+                        active_voice_count_ - i);
             }
         }
         for (Stream &s : streams_) {

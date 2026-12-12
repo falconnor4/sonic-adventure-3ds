@@ -255,6 +255,11 @@ private:
     Sequence sequences_[PORTS] = {};
     float port_gain_[PORTS] = {}; /* 1 from create() */
     Voice voices_[VOICES] = {};
+    /* Indices of on voices, in original slot order. Only the render thread
+     * changes them: note_on inserts, voice_frame retires, silence clears. */
+    uint8_t active_voices_[VOICES] = {};
+    uint32_t active_voice_count_ = 0;
+    void activate_voice(Voice &voice);
     Channel channels_[PORTS][CHANNELS] = {};
     Stream streams_[STREAMS] = {};
     /* the DSP, the fx programs and outputs banks, and each output's level,

@@ -195,6 +195,7 @@ $(3DS_DIR)/obj/gen/%.o: build/gen/%.c $(3DS_TREE)/overlaid.txt $(FLOATS) engine/
 # a host source that includes stdio.h gets newlib's, not Shinobi's
 3DS_ENGINE_CFLAGS := $(3DS_ARCH) -std=gnu17 -O2 -g -fno-strict-aliasing -ffp-contract=off -frounding-math -w \
 	-DNONMATCHING -D__ptr32= -D__uptr= -DSA_3DS=1 -DSA_3DS_RAM=$(3DS_RAM) \
+	$(if $(SA3DS_HEAPWATCH),-DSA3DS_HEAPWATCH=1) \
 	-include engine/native/prelude.h -include engine/3ds/prelude.h
 # the C++ side: the runtime's core, SA1's client, which turns the adapter's
 # records into the engine's calls, the PC's readers of the disc and its PVRs,
@@ -237,6 +238,8 @@ $(3DS_ASM_C): engine/tools/asm2c.py $(foreach f,$(NATIVE_ASM),$(firstword $(subs
 	$(Q)mkdir -p $(@D)
 	$(Q)python3 engine/tools/asm2c.py $@ $(NATIVE_ASM)
 3DS_ASM_OBJ := $(3DS_DIR)/obj/asm.o
+# FIPR and FTRV inline there, as the numeric build's SA_NUMERIC_NATIVE takes them
+$(3DS_ASM_OBJ): private 3DS_ENGINE_CFLAGS += -DSA_NUMERIC_NATIVE_INLINE
 $(3DS_ASM_OBJ): $(3DS_ASM_C) $(3DS_MK) $(3DS_TREE)/overlaid.txt | $(3DS_DIR)
 	@$(call status,3ds,$<)
 	$(Q)$(TARGET_CC) $(3DS_ENGINE_CFLAGS) $(3DS_ENGINE_INC) -c -o $@ $<
@@ -320,7 +323,8 @@ $(3DS_DIR)/obj/stubs.o: $(3DS_DIR)/stubs.c
 3DS_ELF   := $(3DS_DIR)/sa3ds.elf
 3DS_IMAGE := $(3DS_DIR)/sa3ds.3dsx
 3DS_ROMFS := $(3DS_DIR)/romfs
-3DS_WRAPS := $(NATIVE_WRAPS)
+# SA3DS_HEAPWATCH=1 logs the heap's large allocations (engine/3ds/heapwatch.c)
+3DS_WRAPS := $(NATIVE_WRAPS) C3D_UpdateUniforms C3Di_SetTex $(if $(SA3DS_HEAPWATCH),malloc calloc realloc memalign free _Znwj _Znaj)
 3DS_ALL_OBJ := $(3DS_LINK_OBJ) $(3DS_DIR)/obj/stubs.o
 $(3DS_ELF): $(3DS_ALL_OBJ) $(3DS_DIR)/sa3ds.ld $(3DS_DIR)/names.txt
 	@$(call status,link,$@)
@@ -389,13 +393,14 @@ $(3DS_IMAGE): $(3DS_ELF) $(3DS_DIR)/sa3ds.smdh $(3DS_ROMFS)/symbols.bin $(3DS_RO
 	@$(call status,3dsx,$@)
 	$(Q)$(3DS_TOOLS)/3dsxtool $< $@ --smdh=$(3DS_DIR)/sa3ds.smdh --romfs=$(3DS_ROMFS)
 
-# the icon the HOME Menu and the Homebrew Launcher show: the disc's label,
-# flagged (0x1000 at 0x2028) a New 3DS title, which an Old 3DS refuses
+# the icon the HOME Menu and the Homebrew Launcher show: the disc's label.
+# it carries no New 3DS only flag (0x1000 at 0x2028), which an Old 3DS would
+# refuse: the Old 3DS plays too, and the probes got a New 3DS its 124 MB
+# without the flag as with it
 $(3DS_DIR)/sa3ds.smdh: $(3DS_ART)/icon.png | $(3DS_DIR)
 	@$(call status,smdh,$@)
 	$(Q)$(3DS_TOOLS)/smdhtool --create "Sonic Adventure" \
-		"Sonic Adventure for the New 3DS" "SEGA" $< $@.tmp
-	$(Q)python3 engine/tools/smdhflag.py $@.tmp
+		"Sonic Adventure for the 3DS" "SEGA" $< $@.tmp
 	$(Q)mv $@.tmp $@
 
 ## link the 3DS game's .3dsx, from the disc
@@ -557,13 +562,18 @@ $(3DS_CIA_ELF): $(3DS_ELF)
 3DS_CIA_ROMFS := $(3DS_DIR)/romfs-cia
 $(3DS_DIR)/romfs-cia.txt: $(3DS_ROMFS)/symbols.bin $(3DS_ROMFS)/programs.txt $(3DS_ROMFS)/textures.idx \
 		$(3DS_ROMFS)/textures.gpu $(3DS_MOVIES) \
-		$(NATIVE_DISC)/1ST_READ.BIN
+		$(NATIVE_DISC)/1ST_READ.BIN $(if $(US_FOUND),$(US_VOICES))
 	@$(call status,romfs,$(3DS_CIA_ROMFS))
 	$(Q)rm -rf $(3DS_CIA_ROMFS) && mkdir -p $(3DS_CIA_ROMFS)/disc
 	$(Q)cp -al $(3DS_ROMFS)/. $(3DS_CIA_ROMFS)/ 2>/dev/null || cp -a $(3DS_ROMFS)/. $(3DS_CIA_ROMFS)/
 	$(Q)cd $(NATIVE_DISC) && find . -type f ! -name 'track*' ! -iname '*.gdi' -print0 | \
 		xargs -0 sh -c 'cp -al --parents "$$@" $(abspath $(3DS_CIA_ROMFS))/disc 2>/dev/null || \
 			cp -a --parents "$$@" $(abspath $(3DS_CIA_ROMFS))/disc' copy
+	@# the US release's English voices and text, where make us wrote them,
+	@# under us/, which the game reads beside the disc (engine/3ds/main.c)
+	$(Q)[ -z "$(US_FOUND)" ] || { mkdir -p $(3DS_CIA_ROMFS)/us && cd $(US_DIR) && find . -type f -print0 | \
+		xargs -0 sh -c 'cp -al --parents "$$@" $(abspath $(3DS_CIA_ROMFS))/us 2>/dev/null || \
+			cp -a --parents "$$@" $(abspath $(3DS_CIA_ROMFS))/us' copy; }
 	@# each movie beside its SFD, split into its video and its sound
 	$(Q)cd $(3DS_CIA_ROMFS)/disc && find . -type f -iname '*.sfd' | while read -r sfd; do \
 		$(abspath $(3DS_MOVIES)) "$$(dirname "$$sfd")" "$$sfd" || exit 1; done

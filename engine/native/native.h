@@ -21,6 +21,26 @@ static inline void *native_widen(uint32_t reference)
 
 /* the disc's directory, as the runner was given it */
 extern const char *native_disc;
+/* a second directory that native_disc_file looks in for a file the disc
+ * lacks, laid out as the disc is: the US release's English voices, which
+ * engine/tools/usdisc.py writes. its english/ holds the US release's text
+ * by the disc's names, which native_disc_file takes ahead of the disc's.
+ * NULL for none */
+extern const char *native_disc_extra;
+/* nonzero to play the US release's English voices where the extra
+ * directory holds them; 0 for the disc's own Japanese. 1 by default */
+extern int native_voices_english;
+/* nonzero to read the US release's English text where the extra
+ * directory's english/ holds it; 0 for the disc's own Japanese. 1 by
+ * default */
+extern int native_text_english;
+/* text, a line the game prints, or the US release's English line in its
+ * place, where the extra directory's TEXT_EN.BIN pairs one with it in the
+ * modules the game last read (engine/native/text.c) */
+const char *native_text(const char *text);
+/* note name, a file the game opens, where it is a module whose lines
+ * native_text pairs within */
+void native_text_read(const char *name);
 extern unsigned long native_vsyncs;
 /* the stage and act the run begins after the opening. the stage is -1 for
  * the menus */
@@ -168,6 +188,18 @@ struct sa1_figures {
 extern struct sa1_figures sa1_figures;
 /* write the pictures of the run's stage to path, as sa_capture.h's records */
 void native_capture_open(const char *path);
+/* Omit SA_DRAW_OUT resource preparation for a sink that draws only the current
+ * picture. Such a sink must not interpolate hidden objects into later pictures.
+ * Full capture is the default; picture boundaries and later draw names stay. */
+void native_capture_visible_only(int on);
+/* A synchronous sink may lend retained mesh records until the next sink call.
+ * No client mutation may run during the loan. Setting this clears the memo of
+ * model pointers, including when the same callback starts another client. */
+typedef const uint8_t *(*native_mesh_snapshot)(uint32_t mesh, uint32_t *bytes);
+void native_capture_mesh_snapshots(native_mesh_snapshot take);
+/* the capture keeps its own copy of each model's last bytes in place of
+ * the client's, where the client runs on another thread */
+void native_capture_own_mesh_snapshots(void);
 /* the head of the game's record of a pad, Shinobi's PDS_PERIPHERAL */
 struct native_pad {
     uint32_t id, support, on, off, press, release;
@@ -178,6 +210,28 @@ struct native_pad {
  * script of keys to play, and sets native_scripted */
 void native_pad_record(void *pad);
 void native_keys_open(const char *path);
+/* the clock a script of keys plays by. by default it is native_vsyncs, the
+ * vsyncs as they pass, so a frame that runs late moves every later line to an
+ * earlier frame of the game's. under native_keys_by_frame it is
+ * native_frame_vsyncs, which each frame_wait moves on by the frame's interval
+ * whether the frame ran late or not: a script then reaches the same frames of
+ * the game's however fast the machine draws them */
+extern int native_keys_by_frame;
+extern unsigned long native_frame_vsyncs;
+unsigned long native_keys_clock(void);
+/* Optional route-learning input at a script's EOF. It returns another script
+ * line, or zero to finish. Null retains the ordinary script behavior. */
+extern int (*native_keys_more)(char *line, uint32_t bytes);
+#ifdef SA_3DS
+/* Copied observations only; no game pointer escapes the adapter. */
+struct native_route_observation {
+    int alive, game_mode, stage, act, character, mode;
+    uint32_t flags;
+    float position[3], view[16];
+};
+void sa1_route_observe(struct native_route_observation *out);
+#endif
+
 extern int native_scripted;
 /* read the program's own symbols, once. it returns 0 once they are read.
  * else it returns -1 for a file it can't read, and 1 for one with no symbol

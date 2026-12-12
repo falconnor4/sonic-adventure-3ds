@@ -9,6 +9,8 @@
 #include "basic.h"
 #include "png.h"
 #ifdef SA_3DS
+#include <malloc.h>
+
 #include "load_stats.h"
 #include "texels.h"
 
@@ -941,9 +943,39 @@ static void open_gpu_pack(Client &client)
 } // namespace pc
 #endif
 
+#ifdef SA_3DS
+static pc::Client *watched_client;
+
+/* heapwatch's (engine/3ds/heapwatch.c) at each new high of the heap: what
+ * the meshes hold */
+extern "C" void sa3ds_heap_high(void)
+{
+    if (!watched_client) {
+        return;
+    }
+    size_t named = 0, record = 0, made = 0, lent_bytes = 0, lent_count = 0;
+
+    for (const auto &entry : watched_client->names.meshes) {
+        named++;
+        record += entry.second.bytes.capacity();
+        made += entry.second.handle != SA_NULL;
+    }
+    for (const auto &entry : watched_client->lent) {
+        lent_count++;
+        lent_bytes += entry.second.capacity();
+    }
+    fprintf(stderr, "sa3ds: heapwatch meshes %zu named, %zu record bytes, %zu made; %zu lent "
+            "of %zu bytes, %zu stale\n", named, record, made, lent_count, lent_bytes,
+            watched_client->stale.size());
+}
+#endif
+
 sa_pc_client *sa_pc_client_create(sa_engine *engine, const char *const *roots)
 {
     auto *made = new pc::Client;
+#ifdef SA_3DS
+    watched_client = made;
+#endif
 
     made->engine = engine;
     for (; roots != nullptr && *roots != nullptr; roots++) {
@@ -952,9 +984,13 @@ sa_pc_client *sa_pc_client_create(sa_engine *engine, const char *const *roots)
 #ifdef SA_3DS
     /* the 3DS reads its SD card too slowly to index the disc as it starts:
      * the build indexes it on the host, into the image's RomFS */
+    struct mallinfo before_index = mallinfo();
     if (!made->pvrs.read_index("romfs:/textures.idx")) {
         made->pvrs.index(made->disc, "SONICADV");
     }
+    made->pvrs.find(1, "", 0);
+    fprintf(stderr, "sa3ds: the texture index took %ld bytes of heap for %u places\n",
+            (long)(mallinfo().uordblks - before_index.uordblks), made->pvrs.count());
     open_gpu_pack(*made);
 #else
     made->pvrs.index(made->disc, "SONICADV");
@@ -972,6 +1008,26 @@ sa_result sa_pc_client_record(sa_pc_client *client, const void *record)
     memcpy(&head, record, sizeof head);
     return reinterpret_cast<pc::Client *>(client)->record(
         static_cast<const uint8_t *>(record), head.size);
+}
+
+const uint8_t *sa_pc_client_mesh_bytes(sa_pc_client *client, uint32_t mesh,
+                                      uint32_t *bytes)
+{
+    if (bytes == nullptr) {
+        return nullptr;
+    }
+    *bytes = 0;
+    if (client == nullptr) {
+        return nullptr;
+    }
+    const auto &meshes = reinterpret_cast<pc::Client *>(client)->names.meshes;
+    auto found = meshes.find(mesh);
+
+    if (found == meshes.end() || found->second.bytes.empty()) {
+        return nullptr;
+    }
+    *bytes = static_cast<uint32_t>(found->second.bytes.size());
+    return found->second.bytes.data();
 }
 
 void sa_pc_client_report(sa_pc_client *client)
