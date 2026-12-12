@@ -2243,6 +2243,108 @@ static void exact_remove(uint32_t index)
 
 /* the part the land's task draws as it draws model at world, or null. of the
  * model's parts it is the one that stood nearest, and it moves to world */
+/* the parts the land's task found, in the order of its draws, for its last
+ * run and the one it makes now: the same draw of the next run starts its
+ * search from the part it found */
+#define SEQ_PARTS 4096
+static uint32_t seq_last[SEQ_PARTS], seq_now[SEQ_PARTS]; /* from 1 */
+static uint32_t seq_last_count, seq_count, seq_run;
+
+static void seq_turn(void)
+{
+    if (seq_run != task_runs) {
+        memcpy(seq_last, seq_now, seq_count * sizeof seq_now[0]);
+        seq_last_count = seq_count;
+        seq_count = 0;
+        seq_run = task_runs;
+    }
+}
+
+static struct part *part_seed(const NJS_MODEL *model)
+{
+    seq_turn();
+    if (seq_count < seq_last_count && seq_last[seq_count] != 0 &&
+        seq_last[seq_count] <= part_count &&
+        parts[seq_last[seq_count] - 1].model == model) {
+        return &parts[seq_last[seq_count] - 1];
+    }
+    return NULL;
+}
+
+static void part_seen(uint32_t index)
+{
+    seq_turn();
+    if (seq_count < SEQ_PARTS) {
+        seq_now[seq_count++] = index + 1;
+    }
+}
+
+/* the walk's choice among model's parts, given seed among them: the nearest
+ * to world, and of those as near the newest, the chain's first. the walk
+ * keeps the chain's first part where its distance is no number, and so does
+ * this; null where the seed's distance is no number either */
+static struct part *nearest_from(const NJS_MODEL *model, const float world[12],
+                                 struct part *seed)
+{
+    double least = 0;
+    struct part *found = seed;
+    int first = TRUE;
+
+    for (int i = 0; i < 12; i++) {
+        double d = (double)seed->world[i] - world[i];
+
+        least += d * d;
+    }
+    if (least != least) {
+        return NULL;
+    }
+    for (uint32_t at = part_heads[part_home(model)]; at != 0;
+         at = parts[at - 1].next) {
+        struct part *part = &parts[at - 1];
+
+        if (part->model != model) {
+            continue;
+        }
+        if (first) {
+            /* the chain's first, which the walk keeps where its distance is
+             * no number */
+            double own = 0;
+
+            first = FALSE;
+            for (int i = 0; i < 12; i++) {
+                double d = (double)part->world[i] - world[i];
+
+                own += d * d;
+            }
+            if (own != own) {
+                return part;
+            }
+        }
+        if (part == seed) {
+            continue;
+        }
+        int newer = part > found;
+        double along_x = (double)part->world[3] - world[3];
+        double bound = along_x * along_x;
+
+        if (bound > least || (bound == least && !newer)) {
+            continue;
+        }
+        double apart = 0;
+
+        for (int i = 0; i < 12 && apart <= least; i++) {
+            double d = (double)part->world[i] - world[i];
+
+            apart += d * d;
+        }
+        if (apart < least || (apart == least && newer)) {
+            found = part;
+            least = apart;
+        }
+    }
+    return found;
+}
+
 static struct part *part_drawn(const NJS_MODEL *model, const float world[12])
 {
     struct part *found = NULL;
@@ -2268,7 +2370,27 @@ static struct part *part_drawn(const NJS_MODEL *model, const float world[12])
         }
         if (newest != 0) {
             memcpy(parts[newest - 1].world, world, 12 * sizeof world[0]);
+            part_seen(newest - 1);
             return &parts[newest - 1];
+        }
+        /* a part that moves: the walk finds the nearest, the newest of
+         * those as near. the part this draw found in the land's last run
+         * bounds the distance from the start, so the others' x alone
+         * rejects most */
+        struct part *seed = part_seed(model);
+
+        if (seed != NULL) {
+            struct part *nearest = nearest_from(model, world, seed);
+
+            if (nearest != NULL) {
+                uint32_t index = (uint32_t)(nearest - parts);
+
+                exact_remove(index);
+                memcpy(nearest->world, world, 12 * sizeof world[0]);
+                exact_add(index);
+                part_seen(index);
+                return nearest;
+            }
         }
     }
     for (uint32_t at = part_heads[part_home(model)]; at != 0;
@@ -2325,6 +2447,7 @@ static struct part *part_drawn(const NJS_MODEL *model, const float world[12])
         exact_remove(index);
         memcpy(found->world, world, 12 * sizeof world[0]);
         exact_add(index);
+        part_seen(index);
     }
     return found;
 }
