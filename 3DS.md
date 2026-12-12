@@ -116,7 +116,7 @@ The SD card holds:
 | `taskprofile 1` or `taskprofile 1 FROM UNTIL` | with `profile 1`, attribute callback time in the chosen vsync window (default 600 to 1200); off by default |
 | `route 1` | pause at the key script's end to learn a route through `engine/tools/route3ds.py`; forces 30 FPS and drawing on the game thread; disable for performance replay |
 | `aa 0` | draw the top screen without its 2x1 supersampling (on by default) |
-| `thread 1` or `thread 0` | draw on a thread of its own on the New 3DS's third core, or on the game's thread (by default a console draws on the third core, with the sound mixing on the system core, and Azahar, which runs that core slowly, on the game's thread) |
+| `thread 1` or `thread 0` | draw on a thread of its own (the New 3DS's third core, or an Old 3DS's system core), or on the game's thread (by default a New 3DS console draws on the third core with the sound on the system core, Azahar's New 3DS on the game's thread, and an Old 3DS on the system core with the sound on the game's core) |
 
 The 3DS's A, B, X, Y, START and the D-pad are the Dreamcast pad's; L or ZL is
 the left trigger and R or ZR the right; the circle pad is the stick. HOME and
@@ -540,9 +540,14 @@ third, else on the third. Music and voices stream from the RomFS through a
 32 KB window rather than whole.
 
 Worker placement checks the console model before the backend starts audio.
-Only a New 3DS is asked for its third core; other models, or a failed model
-query, keep drawing on the game thread and try the system core for audio and
-the watchdog. A failed drawing-thread creation also updates the pacing flag
+Only a New 3DS is asked for its third core. An Old 3DS (or a failed model
+query) draws on the system core instead, at the 80% of its time an
+application may take, and mixes the sound on the game's core above the
+game's thread; `thread 0` keeps the drawing on the game thread, with the
+sound on the system core. In Azahar's Old 3DS mode, standing at Emerald
+Coast's start, a vsync took 16.9 ms drawing on the system core against 21.0
+on the game thread, though Azahar runs the system core slower than the
+game's. It hasn't been tried on a console yet. A failed drawing-thread creation also updates the pacing flag
 to reflect that drawing remains on the game thread.
 
 On a New 3DS the drawing runs on the third core, beside the game's

@@ -1984,6 +1984,10 @@ constexpr float EFFECTS_FULL = 0.9F;
 constexpr uint64_t EFFECTS_RETRY = 10;
 constexpr uint64_t EFFECTS_LONGEST = 600;
 uint32_t effects_bypasses;
+/* the effects stay off for good: an Old 3DS mixing on the game's core, where
+ * they'd take the game's time. the system core's mixing, which can't keep
+ * up with them, left them off there as well */
+bool effects_held;
 
 void guard_mixing(Backend &b, uint64_t mixing_ticks)
 {
@@ -2007,7 +2011,7 @@ void guard_mixing(Backend &b, uint64_t mixing_ticks)
             fprintf(stderr, "engine: the sound's effects off, its mixing at %d%% of its time\n",
                     (int)(load * 100.0F));
         }
-    } else if (now >= back_at) {
+    } else if (now >= back_at && !effects_held) {
         b.sound.bypass_effects(false);
         tried_at = now;
         retried = true;
@@ -2102,13 +2106,23 @@ void open_sound(Backend &b)
      * all the time, left the drawing a record a second, and Station Square's
      * load never ended. else the game's own core */
     s32 priority = 0x30;
-    bool system_first = sa3ds_drawing_thread != 0;
+    bool system_first = sa3ds_drawing_thread != 0 && sa3ds_has_core2;
+    /* an Old 3DS whose drawing takes the system core mixes on the game's,
+     * above the game's thread */
+    bool game_first = sa3ds_drawing_thread != 0 && !sa3ds_has_core2;
 
     int core = -1;
 
     svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
     b.audio = nullptr;
-    if (system_first && R_SUCCEEDED(APT_SetAppCpuTimeLimit(80)) &&
+    if (game_first) {
+        b.sound.bypass_effects(true);
+        effects_held = true;
+        if ((b.audio = threadCreate(audio_main, &b, 32 * 1024, priority - 1, 0, false)) != nullptr) {
+            core = 0;
+        }
+    }
+    if (b.audio == nullptr && system_first && R_SUCCEEDED(APT_SetAppCpuTimeLimit(80)) &&
         (b.audio = threadCreate(audio_main, &b, 32 * 1024, priority - 1, 1, false)) != nullptr) {
         core = 1;
     }
@@ -2116,7 +2130,7 @@ void open_sound(Backend &b)
         (b.audio = threadCreate(audio_main, &b, 32 * 1024, priority - 1, 2, false)) != nullptr) {
         core = 2;
     }
-    if (b.audio == nullptr && R_SUCCEEDED(APT_SetAppCpuTimeLimit(30)) &&
+    if (b.audio == nullptr && !game_first && R_SUCCEEDED(APT_SetAppCpuTimeLimit(30)) &&
         (b.audio = threadCreate(audio_main, &b, 32 * 1024, priority - 1, 1, false)) != nullptr) {
         core = 1;
     }

@@ -197,6 +197,9 @@ void native_capture_visible_only(int on);
  * model pointers, including when the same callback starts another client. */
 typedef const uint8_t *(*native_mesh_snapshot)(uint32_t mesh, uint32_t *bytes);
 void native_capture_mesh_snapshots(native_mesh_snapshot take);
+/* the capture keeps its own copy of each model's last bytes in place of
+ * the client's, where the client runs on another thread */
+void native_capture_own_mesh_snapshots(void);
 /* the head of the game's record of a pad, Shinobi's PDS_PERIPHERAL */
 struct native_pad {
     uint32_t id, support, on, off, press, release;

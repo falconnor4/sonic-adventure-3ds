@@ -225,11 +225,21 @@ static void open_drawing(void)
     LightEvent_Init(&due, RESET_ONESHOT);
     LightEvent_Signal(&drawn);
     svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
-    drawing = threadCreate(drawing_main, NULL, 256 * 1024, priority, 2, false);
+    /* the New 3DS's third core, else the system core at the most of its
+     * time an application may take */
+    int core = sa3ds_has_core2 ? 2 : 1;
+
+    if (core == 1 && R_FAILED(APT_SetAppCpuTimeLimit(80))) {
+        drawing = NULL;
+    } else {
+        drawing = threadCreate(drawing_main, NULL, 256 * 1024, priority, core, false);
+    }
     if (drawing == NULL) {
         sa3ds_drawing_thread = 0;
     }
-    native_log("sa1: drawing on %s", drawing ? "the third core" : "the game's thread");
+    native_log("sa1: drawing on %s", !drawing    ? "the game's thread"
+                                     : core == 2 ? "the third core"
+                                                 : "the system core");
 }
 
 /* a vsync: the home menu and the power button get their turn, and the game's
@@ -432,8 +442,16 @@ void native_play_open(const char *disc, int recorded)
     if (sa3ds_resident < 0) {
         sa3ds_resident = !sa3ds_has_core2;
     }
+    /* an Old 3DS draws on the system core, at the 80% of its time an
+     * application may take, with the sound on the game's core, in Azahar
+     * too, whose system core runs slower than the game's: there, standing at
+     * Emerald Coast's start, a vsync took 16.9 ms against 21.0 drawing on
+     * the game's thread. settings.txt's "thread 0" draws on the game's
+     * thread. not yet tried on a console */
     if (!sa3ds_has_core2) {
-        sa3ds_drawing_thread = 0;
+        if (sa3ds_drawing_thread < 0) {
+            sa3ds_drawing_thread = 1;
+        }
     } else if (sa3ds_drawing_thread < 0) {
         sa3ds_drawing_thread = !emulated();
     }
@@ -470,8 +488,13 @@ void native_play_open(const char *disc, int recorded)
      * it has no interpolated world that could need a hidden model. */
     native_capture_visible_only(1);
     /* A separate drawing thread may mutate the client during capture.
-     * Borrow snapshots only when this thread owns both capture and client. */
-    native_capture_mesh_snapshots(drawing ? NULL : mesh_snapshot);
+     * Borrow the client's snapshots only when this thread owns both capture
+     * and client; else the capture keeps its own. */
+    if (drawing) {
+        native_capture_own_mesh_snapshots();
+    } else {
+        native_capture_mesh_snapshots(mesh_snapshot);
+    }
     native_picture_sink = give_picture;
     native_pace = wait_vsync;
     /* a script of keys gives the pad in place of the buttons */

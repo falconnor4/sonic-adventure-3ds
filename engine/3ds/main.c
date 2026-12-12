@@ -254,7 +254,7 @@ void native_vsync(void)
                    (sa3ds_ticks_all > spent ? sa3ds_ticks_all - spent : 0) * ms,
                    (sa3ds_ticks_give - sa3ds_ticks_render) * ms,
                    sa3ds_ticks_render * ms, sa3ds_ticks_wait * ms,
-                   sa3ds_drawing_thread ? " (the drawing on the third core)" : "");
+                   sa3ds_drawing_thread ? " (the drawing on its own core)" : "");
         if (sa3ds_profile) {
             /* the GPU's submission by part (backend.cpp) */
             extern uint64_t sa3ds_ticks_begin, sa3ds_ticks_parts[5], sa3ds_ticks_meshes;

@@ -607,6 +607,29 @@ void native_capture_mesh_snapshots(native_mesh_snapshot take)
     snapshot_checks = snapshot_matches = 0;
 }
 
+/* the capture's own snapshots, where the client's lie on another thread:
+ * each memo keeps the bytes the model it holds last gave, as the client
+ * keeps the bytes of the mesh its hash names, all of them within
+ * OWN_SNAPSHOT_ROOM bytes. a memo the room can't take goes without one,
+ * and hashes its model each draw */
+#define OWN_SNAPSHOT_ROOM (1536U * 1024U)
+static int own_snapshots;
+static uint8_t *own_bytes[MESH_MEMOS];
+static uint32_t own_size[MESH_MEMOS], own_room[MESH_MEMOS], own_total;
+
+static const uint8_t *own_snapshot_unused(uint32_t mesh, uint32_t *bytes)
+{
+    (void)mesh;
+    *bytes = 0;
+    return NULL;
+}
+
+void native_capture_own_mesh_snapshots(void)
+{
+    native_capture_mesh_snapshots(own_snapshot_unused);
+    own_snapshots = 1;
+}
+
 static uint32_t mesh_memo_slot(const NJS_MODEL *model)
 {
     return ((uint32_t)((uintptr_t)model / 4) * 2654435761U) >> 23;
@@ -736,7 +759,12 @@ static uint32_t mesh_of(const NJS_MODEL *model)
     if (mesh_snapshot) {
         memo = mesh_memo_slot(model);
         if (mesh_memos[memo].model == model) {
-            snapshot = mesh_snapshot(mesh_memos[memo].id, &snapshot_bytes);
+            if (!own_snapshots) {
+                snapshot = mesh_snapshot(mesh_memos[memo].id, &snapshot_bytes);
+            } else if (own_size[memo] != 0) {
+                snapshot = own_bytes[memo];
+                snapshot_bytes = own_size[memo];
+            }
         }
     }
     if (snapshot) {
@@ -773,6 +801,26 @@ static uint32_t mesh_of(const NJS_MODEL *model)
         }
 #endif
         hash = model_hash(model, sizes);
+        if (own_snapshots) {
+            /* the memo's bytes become this model's, where the room holds */
+            uint64_t n = model_bytes(model, sizes, NULL);
+
+            own_size[memo] = 0;
+            if (n <= MESH_ROOM && n > own_room[memo] &&
+                own_total - own_room[memo] + n <= OWN_SNAPSHOT_ROOM) {
+                uint8_t *more = realloc(own_bytes[memo], (size_t)n);
+
+                if (more != NULL) {
+                    own_total += (uint32_t)n - own_room[memo];
+                    own_bytes[memo] = more;
+                    own_room[memo] = (uint32_t)n;
+                }
+            }
+            if (n <= own_room[memo]) {
+                model_bytes(model, sizes, own_bytes[memo]);
+                own_size[memo] = (uint32_t)n;
+            }
+        }
     }
 #ifdef SA_3DS
     sa3ds_ticks_capture[1] += CAPTURE_TICK() - hashing;
