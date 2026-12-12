@@ -431,6 +431,17 @@ static inline uint64_t mix(uint64_t hash, const void *data, size_t bytes)
         at += 8;
         bytes -= 8;
     }
+    /* a word's step, where the ARM11 multiplies 64 bits in several
+     * instructions: a model's points leave four bytes where their count is
+     * odd */
+    if (bytes >= 4) {
+        uint32_t word;
+
+        memcpy(&word, at, 4);
+        hash = (hash ^ word) * 0x9e3779b97f4a7c15ULL;
+        at += 4;
+        bytes -= 4;
+    }
     while (bytes-- > 0) {
         hash = (hash ^ *at++) * 0x9e3779b97f4a7c15ULL;
     }
@@ -2164,6 +2175,72 @@ static uint32_t part_home(const NJS_MODEL *model)
     return (uint32_t)(((uintptr_t)model / 4) * 2654435761U) % SCENE_PARTS;
 }
 
+/* the parts by model and place, so a part found where it stood takes no walk
+ * of its model's chain: each chain of exact_heads holds the parts whose
+ * model and world key there, from 1, by exact_next. a world with a value
+ * that isn't finite keys nowhere, and its part goes uncounted here. -0 keys
+ * as 0, so worlds that key alike and compare equal are those part_drawn
+ * finds no distance between */
+#define EXACT_SLOTS 4096
+static uint32_t exact_heads[EXACT_SLOTS];
+static uint32_t exact_next[SCENE_PARTS];
+static uint16_t exact_slot[SCENE_PARTS]; /* where a part keys, or EXACT_SLOTS */
+
+static uint32_t exact_key(const NJS_MODEL *model, const float world[12])
+{
+    uint32_t h = (uint32_t)(uintptr_t)model * 2654435761U;
+
+    for (int i = 0; i < 12; i++) {
+        uint32_t bits;
+        float v = world[i] == 0.0F ? 0.0F : world[i];
+
+        if (!isfinite(v)) {
+            return EXACT_SLOTS;
+        }
+        memcpy(&bits, &v, sizeof bits);
+        h = (h ^ bits) * 0x01000193U;
+        h ^= h >> 15;
+    }
+    return h % EXACT_SLOTS;
+}
+
+static int same_world(const float a[12], const float b[12])
+{
+    for (int i = 0; i < 12; i++) {
+        if (!(a[i] == b[i])) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static void exact_add(uint32_t index)
+{
+    uint32_t slot = exact_key(parts[index].model, parts[index].world);
+
+    exact_slot[index] = (uint16_t)slot;
+    if (slot == EXACT_SLOTS) {
+        return;
+    }
+    exact_next[index] = exact_heads[slot];
+    exact_heads[slot] = index + 1;
+}
+
+static void exact_remove(uint32_t index)
+{
+    uint32_t slot = exact_slot[index];
+
+    if (slot == EXACT_SLOTS) {
+        return;
+    }
+    for (uint32_t *at = &exact_heads[slot]; *at != 0; at = &exact_next[*at - 1]) {
+        if (*at == index + 1) {
+            *at = exact_next[index];
+            return;
+        }
+    }
+}
+
 /* the part the land's task draws as it draws model at world, or null. of the
  * model's parts it is the one that stood nearest, and it moves to world */
 static struct part *part_drawn(const NJS_MODEL *model, const float world[12])
@@ -2174,6 +2251,25 @@ static struct part *part_drawn(const NJS_MODEL *model, const float world[12])
 
     if (!scene_task || sa1_step_task != scene_task) {
         return NULL;
+    }
+    /* the walk below finds the first of the chain that stands at world,
+     * where one does: the chain runs from the newest part, so that is the
+     * newest of the model's parts that stand there */
+    uint32_t slot = exact_key(model, world);
+
+    if (slot != EXACT_SLOTS) {
+        uint32_t newest = 0;
+
+        for (uint32_t at = exact_heads[slot]; at != 0; at = exact_next[at - 1]) {
+            if (at > newest && parts[at - 1].model == model &&
+                same_world(parts[at - 1].world, world)) {
+                newest = at;
+            }
+        }
+        if (newest != 0) {
+            memcpy(parts[newest - 1].world, world, 12 * sizeof world[0]);
+            return &parts[newest - 1];
+        }
     }
     for (uint32_t at = part_heads[part_home(model)]; at != 0;
          at = parts[at - 1].next) {
@@ -2224,7 +2320,11 @@ static struct part *part_drawn(const NJS_MODEL *model, const float world[12])
         }
     }
     if (found) {
+        uint32_t index = (uint32_t)(found - parts);
+
+        exact_remove(index);
         memcpy(found->world, world, 12 * sizeof world[0]);
+        exact_add(index);
     }
     return found;
 }
@@ -2475,6 +2575,7 @@ static void part_give(const NJS_MODEL *model, const struct draw_state *state,
     memcpy(part->world, draw.object_to_world, sizeof part->world);
     part->reads.mesh = table_hold(&meshes, reads.mesh);
     part->reads.list = table_hold(&lists, reads.list);
+    exact_add(part_count);
     part_heads[home] = ++part_count;
     parts_most = part_count > parts_most ? part_count : parts_most;
     emit(SA_REC_DRAW, &draw, sizeof draw, NULL, 0);
@@ -2743,6 +2844,7 @@ void native_land_released(void)
     part_count = 0;
     parts_drawn_count = 0;
     memset(part_heads, 0, sizeof part_heads);
+    memset(exact_heads, 0, sizeof exact_heads);
     memset(meshes.holds, 0, sizeof meshes.holds);
     memset(lists.holds, 0, sizeof lists.holds);
 }
