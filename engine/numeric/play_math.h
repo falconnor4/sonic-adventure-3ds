@@ -38,4 +38,29 @@ void sa_ftrv(const float m[16], const float v[4], float out[4]);
 void sa_fsca(uint32_t angle, float out[2]);
 float sa_fsrra(float a);
 
+/* SA_NUMERIC_NATIVE_INLINE, which the 3DS's asm2c C takes: FIPR and FTRV as
+ * fast.c's SA_NUMERIC_NATIVE computes them, the same sums in the same order,
+ * inline in place of a call and a copy through the stack */
+#ifdef SA_NUMERIC_NATIVE_INLINE
+static inline float sa_fipr_inline(const float a[4], const float b[4])
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+}
+
+static inline void sa_ftrv_inline(const float m[16], const float v[4], float out[4])
+{
+    float o[4];
+
+    for (int i = 0; i < 4; i++) {
+        o[i] = m[i] * v[0] + m[4 + i] * v[1] + m[8 + i] * v[2] + m[12 + i] * v[3];
+    }
+    out[0] = o[0];
+    out[1] = o[1];
+    out[2] = o[2];
+    out[3] = o[3];
+}
+#define sa_fipr sa_fipr_inline
+#define sa_ftrv sa_ftrv_inline
+#endif
+
 #endif

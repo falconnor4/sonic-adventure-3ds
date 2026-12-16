@@ -311,10 +311,14 @@ $(NATIVE)/obj/engine/sa1/movie.o: $(PL_MPEG_FETCHED)
 # The adapter takes the game's rounding as the game's own C does, where it
 # decides state a later draw reads. On Windows it takes none of Microsoft's
 # old names, as mingw's string.h declares strupr, and ninja.h Ninja's own
+# The host's C library comes ahead of the SDK's headers. Nix's clang adds its
+# glibc with -idirafter too, after ours, so the SDK's stdio.h would win.
+NATIVE_LIBC := $(patsubst %/stdio.h,%,$(firstword $(filter %/stdio.h,$(shell \
+	$(NATIVE_CC) $(NATIVE_ARCH) $(NATIVE_SYSTEM) -xc -M -include stdio.h /dev/null 2>/dev/null))))
 NATIVE_SA1_CFLAGS := $(NATIVE_ARCH) $(NATIVE_SYSTEM) $(if $(NATIVE_WINDOWS),-DNO_OLDNAMES) \
 	-DNATIVE_DOMAIN=$(NATIVE_DOMAIN)ULL -std=gnu17 -O2 -g -fms-extensions \
 	-fno-strict-aliasing -ffp-contract=off -frounding-math \
-	-DNONMATCHING -include engine/native/prelude.h -idirafter sdk/include -Isdk -Isrc -Iengine/native -Iengine/sa1 \
+	-DNONMATCHING -include engine/native/prelude.h $(addprefix -idirafter ,$(NATIVE_LIBC)) -idirafter sdk/include -Isdk -Isrc -Iengine/native -Iengine/sa1 \
 	-I$(ENGINE_INCLUDE) $(PLAY_MATH_INCLUDE) \
 	-I$(dir $(PL_MPEG))
 # It reads Ninja's models and motions as the game lays them out, in the SH-4's
@@ -465,7 +469,9 @@ $(NATIVE)/stubs.c: $(NATIVE_LINK_OBJ) engine/tools/stubs.py engine/native/stubs.
 		$(foreach i,advertise b_robo b_e101_r loader,config/$i/splits.txt) $(NATIVE_LINKED) $(NATIVE_EXPLORED)
 	@$(call status,stubs,$@)
 	$(Q)NM=$(NATIVE_NM) python3 engine/tools/stubs.py $@ $(NATIVE_LINK_OBJ) --aliases $(NATIVE)/aliases.txt \
-		--base $(NATIVE_DOMAIN) $(if $(NATIVE_WINDOWS),--libraries $(NATIVE_LIBRARIES)) $(NATIVE_EXPLORING)
+		--base $(NATIVE_DOMAIN) --libraries $(if $(NATIVE_WINDOWS),$(NATIVE_LIBRARIES),$(NATIVE_HOST_LIBRARIES)) $(NATIVE_EXPLORING)
+# Linux's C library, where the compiler finds it, which on Nix is no /lib
+NATIVE_HOST_LIBRARIES = $(foreach i,libc.so.6 libm.so.6,$(shell $(NATIVE_CC) -print-file-name=$i))
 # Windows' C library: the UCRT's, mingw's, its POSIX clocks' and compiler-rt's
 NATIVE_LIBRARIES = $(addprefix $(LLVM_MINGW)/x86_64-w64-mingw32/lib/,libucrt.a libmingwex.a libmingw32.a \
 	libwinpthread.a libkernel32.a) $(wildcard $(LLVM_MINGW)/lib/clang/*/lib/windows/libclang_rt.builtins-x86_64.a)
@@ -631,6 +637,27 @@ native: $(NATIVE)/census.txt $(NATIVE)/run.txt $(NATIVE)/stripped.txt $(NATIVE)/
 		"host failed, which the log's first such line names:" \
 		"$$(grep -m 1 "$(NATIVE_UNREAD)" $(NATIVE)/run.txt)"; exit 1; }
 
+# The US release's English voices and text, where orig-us/ holds the US
+# disc's .cue and its tracks: usdisc.py writes its voices' archive, the map
+# from the Japanese disc's voices to it, and the English message files under
+# build/us/, which the game reads beside the disc. A .cue's name may hold spaces, so make asks only whether one is
+# there, and the recipe finds it. Without one the game plays the Japanese
+# voices alone
+US_DIR    := build/us
+US_VOICES := $(US_DIR)/SONICADV/VOICE_US.MAP
+US_FOUND  := $(shell find orig-us/ -maxdepth 1 -iname '*.cue' 2> /dev/null | head -n 1)
+$(NATIVE)/obj/engine/native/runner.o: NATIVE_HOST_CFLAGS += -DNATIVE_BUILD_US='"$(abspath $(US_DIR))"'
+$(US_VOICES): engine/tools/usdisc.py $(NATIVE_DISC)/SONICADV/EVENT_ADX.AFS
+	@$(call status,usdisc,$@)
+	$(Q)cue=$$(find orig-us/ -maxdepth 1 -iname '*.cue' | head -n 1) && [ -n "$$cue" ] || \
+		{ echo "$@: orig-us/ holds no .cue of the US release"; exit 1; }; \
+		python3 -I engine/tools/usdisc.py "$$cue" $(NATIVE_DISC) $(US_DIR)
+ifneq ($(US_FOUND),)
+pc: $(US_VOICES)
+endif
+# It writes the US release's English voices and text from orig-us/'s .cue, in build/us/
+us: $(US_VOICES)
+
 # The PC game, play, from the disc: the Makefile's rules write
 # build/gen/ from orig/, the bodies where their sources' tables of offsets
 # place them, and nothing compiles a stub, runs SHC, reads make dc's link or
@@ -667,20 +694,38 @@ play: $(NATIVE)/play
 NATIVE_SA1_TEST_C := engine/tests/sa1.c engine/sa1/live.c engine/sa1/sprites.c engine/sa1/records.c \
 	engine/sa1/ninja.c engine/sa1/sound.c sdk/ninja/njkm.c
 NATIVE_SA1_TEST_OBJ := $(NATIVE_SA1_TEST_C:%.c=build/engine/tests/sa1-obj/%.o)
+# The fixture has SH-4-width pointers to its own statics as well as fixed
+# register addresses. Darwin's ordinary image starts above 4 GiB. An x86-64
+# image with a small page-zero keeps both below it; Apple Silicon runs this
+# one test under Rosetta, leaving the native game and other tests untouched.
+NATIVE_SA1_TEST_MATH := $(call play_math_reference,$(NATIVE_PLAY_MATH))
+ifneq ($(MACOS),)
+ifeq ($(NATIVE_WINDOWS),)
+NATIVE_SA1_TEST_ARCH := -arch x86_64
+NATIVE_SA1_TEST_LINK := -Wl,-pagezero_size,0x1000 -Wl,-no_pie
+NATIVE_SA1_TEST_MATH := build/engine/tests/sa1-obj/math.o
+$(NATIVE_SA1_TEST_MATH): engine/numeric/math.c engine/numeric/sh4_fpu_approx.h $(PLAY_MATH_DEPS) $(NATIVE_MK) $(ENGINE_CLANG)
+	$(Q)mkdir -p $(@D)
+	$(Q)$(NATIVE_CC) $(NATIVE_HOST_CFLAGS) $(NATIVE_SA1_TEST_ARCH) -O2 -c -o $@ $<
+endif
+endif
+$(NATIVE_SA1_TEST_OBJ): NATIVE_SA1_CFLAGS += $(NATIVE_SA1_TEST_ARCH)
 # The test's objects lie outside $(NATIVE), in one directory whatever the
 # request, so the directory keeps the request's record itself
-$(call record,build/engine/tests/sa1-obj/request.txt,$(NATIVE_REQUEST))
+$(call record,build/engine/tests/sa1-obj/request.txt,$(NATIVE_REQUEST) $(NATIVE_SA1_TEST_ARCH) $(NATIVE_SA1_TEST_LINK))
 $(NATIVE_SA1_TEST_OBJ): build/engine/tests/sa1-obj/%.o: %.c $(wildcard engine/sa1/*.h) $(wildcard engine/include/*.h) \
 		engine/native/native.h $(PLAY_MATH_HEADER) $(NATIVE_PRELUDE) engine/tools/marks.py engine/tools/refs.py \
 		$(NATIVE_MK) build/engine/tests/sa1-obj/request.txt
 	$(Q)mkdir -p $(@D)
 	$(Q)$(call native_ninja,-w)
 -include $(NATIVE_SA1_TEST_OBJ:.o=.d)
-build/engine/tests/sa1: $(NATIVE_SA1_TEST_OBJ) $(call play_math_reference,$(NATIVE_PLAY_MATH))
-	$(Q)$(NATIVE_CC) $(NATIVE_SA1_CFLAGS) -no-pie -o $@ $^ -lm
+build/engine/tests/sa1: $(NATIVE_SA1_TEST_OBJ) $(NATIVE_SA1_TEST_MATH)
+	$(Q)$(NATIVE_CC) $(NATIVE_SA1_CFLAGS) $(NATIVE_SA1_TEST_ARCH) $(or $(NATIVE_SA1_TEST_LINK),-no-pie) -o $@ $^ -lm
 engine-test: engine-sa1
 engine-sa1: build/engine/tests/sa1 build/engine/tests/pictures
 	$(Q)$< build/engine/tests/sa1.capture
+	$(Q)SA1_TEST_MESH_SNAPSHOTS=1 $< build/engine/tests/sa1-snapshots.capture
+	$(Q)cmp build/engine/tests/sa1.capture build/engine/tests/sa1-snapshots.capture
 	$(Q)build/engine/tests/pictures build/engine/tests/sa1.capture
 	$(Q)python3 engine/tests/boundary.py
 	@$(call status,sa1,the adapter's contracts$(comma) its capture through a client$(comma) and what a backend may read)
@@ -698,3 +743,21 @@ engine-native-tools: $(call play_math_reference,$(PLAY_MATH_HOST))
 		echo "$$out" | tail -n 1
 	@$(call status,native,the slice's passes$(comma) its textures$(comma) its reads of the disc$(comma) the memory card$(comma) the threads and its symbols)
 .PHONY: engine-native-tools
+
+# Owner-data-free script/continued-input contract.
+build/engine/tests/pad-script: engine/tests/pad_script.c engine/native/pads.c engine/native/native.h $(ENGINE_CC)
+	$(Q)mkdir -p $(@D)
+	$(Q)$(CC) $(ENGINE_CFLAGS) -O2 -Iengine/native -o $@ engine/tests/pad_script.c engine/native/pads.c
+engine-test-pads: build/engine/tests/pad-script
+	$(Q)$<
+engine-test: engine-test-pads
+.PHONY: engine-test-pads
+
+# Task timing uses a fake clock: no owner data or 3DS SDK is needed.
+build/engine/tests/task-profile: engine/tests/task_profile.c engine/3ds/task_profile.c engine/3ds/task_profile.h engine/3ds/load_stats.h $(ENGINE_CC)
+	$(Q)mkdir -p $(@D)
+	$(Q)$(CC) $(ENGINE_CFLAGS) -o $@ $<
+engine-test-task-profile: build/engine/tests/task-profile
+	$(Q)$<
+engine-test: engine-test-task-profile
+.PHONY: engine-test-task-profile

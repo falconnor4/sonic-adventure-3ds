@@ -93,7 +93,8 @@ HEAP_ALIGNMENT = 32
 # the names the host's linker defines, which the shim reads, and the P2 call
 # native.mk's link places
 LINKER = {'__executable_start', 'etext', 'edata', 'end', '__data_start', '_end',
-          '_GLOBAL_OFFSET_TABLE_', 'syCacheICI_P2_', '__game_ram'}
+          '_GLOBAL_OFFSET_TABLE_', 'syCacheICI_P2_', '__game_ram',
+          '__game_ram_low_end', '__game_ram_high_start', '__game_ram_end'}
 
 
 def rows(path, host):

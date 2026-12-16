@@ -22,7 +22,14 @@ enum { PHASE_ATTACK, PHASE_DECAY1, PHASE_DECAY2, PHASE_RELEASE };
 enum { FORMAT_PCM16 = 0, FORMAT_PCM8 = 1, FORMAT_ADPCM = 2 };
 
 constexpr uint32_t QUEUE = SA_PC_SOUND_QUEUE;
-constexpr double RATE = SA_PC_SOUND_RATE;
+/* the mix's rate: SA_PC_SOUND_RATE, the AICA's, but where Sound::set_rate
+ * chose another before the first note. RATE_SCALE carries a voice's step,
+ * which is the AICA's, to it */
+double RATE = SA_PC_SOUND_RATE;
+double RATE_SCALE = 1.0;
+/* 1 / RATE, so a stream's step multiplies where the ARM11's double divide
+ * took dozens of cycles each frame */
+double RATE_PER = 1.0 / SA_PC_SOUND_RATE;
 constexpr double LEVELS = 1024.0;
 constexpr double TL_DB = 0.375; /* a total level's step, in dB */
 /* the mix's scale: a voice or a stream at its loudest takes full scale, and
@@ -235,18 +242,21 @@ double decibels(double db)
  * gain is worked out once, not each frame of each voice. a level between two
  * takes the line between their gains, which strays from the curve by under
  * 0.0002 dB */
+/* built as the program starts, where a function's own static would test a
+ * guard behind a memory barrier each call: each frame of each voice */
+const struct EnvelopeGains {
+    float at[static_cast<int>(LEVELS) + 1];
+
+    EnvelopeGains()
+    {
+        for (int i = 0; i <= static_cast<int>(LEVELS); i++) {
+            at[i] = static_cast<float>(decibels(-i * 3.0 / 32.0));
+        }
+    }
+} gains;
+
 float envelope_gain(double level)
 {
-    static const struct Gains {
-        float at[static_cast<int>(LEVELS) + 1];
-
-        Gains()
-        {
-            for (int i = 0; i <= static_cast<int>(LEVELS); i++) {
-                at[i] = static_cast<float>(decibels(-i * 3.0 / 32.0));
-            }
-        }
-    } gains;
     int whole = static_cast<int>(level);
     float part = static_cast<float>(level - whole);
 
@@ -704,6 +714,7 @@ void Sound::silence()
     for (Voice &v : voices_) {
         v.on = false;
     }
+    active_voice_count_ = 0;
     for (uint32_t i = 0; i < STREAMS; i++) {
         streams_[i].playing = false;
         wait_[i] = 0;
@@ -857,6 +868,26 @@ void Sound::gains(Voice &v) const
     v.send = static_cast<float>(send_gain(v.send_level));
 }
 
+/* Keep the same slot order as the full-array render loop. Stealing an on
+ * voice replaces its contents without adding its slot a second time. */
+void Sound::activate_voice(Voice &voice)
+{
+    static_assert(VOICES <= 256, "voice indices fit in one byte");
+    uint32_t index = static_cast<uint32_t>(&voice - voices_);
+    uint32_t at = 0;
+
+    while (at < active_voice_count_ && active_voices_[at] < index) {
+        at++;
+    }
+    if (at < active_voice_count_ && active_voices_[at] == index) {
+        return;
+    }
+    memmove(active_voices_ + at + 1, active_voices_ + at,
+            active_voice_count_ - at);
+    active_voices_[at] = static_cast<uint8_t>(index);
+    active_voice_count_++;
+}
+
 /* a voice that is free, or else the oldest released, or else the oldest */
 Voice *Sound::take_voice()
 {
@@ -988,6 +1019,7 @@ void Sound::note_on(uint32_t port, uint32_t channel, uint32_t key,
             v.damping = damping(r28 & 31);
             v.filter_at = -1;
             gains(v);
+            activate_voice(v);
             played = true;
             break;
         }
@@ -1124,6 +1156,23 @@ void Sound::lfo_frame(Voice &v, double &pitch, double &gain)
  * float, 4 bits of exponent over 9 of mantissa. it is 0.99 at 0x1ff8 and
  * halves every 512 levels down. at 0x1ff8 and Q 4, the filter passes all but
  * 0.4 dB at half the output's rate */
+/* ldexp(512 + (at & 511), (at >> 9) - 25), the filter's f at the level
+ * at: a power of two times a whole number, which a table's product gives as
+ * exactly, where ldexp took a call of the library's each change */
+inline double filter_f(int at)
+{
+    static_assert(sizeof(double) == 8, "a double is 64 bits");
+    if (at < 0 || at > 0x1fff) {
+        return ldexp(512 + (at & 511), (at >> 9) - 25);
+    }
+    /* 2^-25 to 2^-10 */
+    static const double powers[16] = {
+        0x1p-25, 0x1p-24, 0x1p-23, 0x1p-22, 0x1p-21, 0x1p-20, 0x1p-19, 0x1p-18,
+        0x1p-17, 0x1p-16, 0x1p-15, 0x1p-14, 0x1p-13, 0x1p-12, 0x1p-11, 0x1p-10};
+
+    return (512 + (at & 511)) * powers[at >> 9];
+}
+
 float Sound::filter_frame(Voice &v, float x)
 {
     int phase = v.filter_phase > PHASE_RELEASE ? PHASE_RELEASE : v.filter_phase;
@@ -1141,7 +1190,7 @@ float Sound::filter_frame(Voice &v, float x)
     int at = static_cast<int>(v.cutoff);
 
     if (at != v.filter_at) {
-        double f = ldexp(512 + (at & 511), (at >> 9) - 25);
+        double f = filter_f(at);
 
         v.filter_gain = f * f;
         v.filter_b1 = 2 - f * v.damping - f * f;
@@ -1157,9 +1206,23 @@ float Sound::filter_frame(Voice &v, float x)
     return static_cast<float>(y);
 }
 
+/* whether d is other than 0, by its bits: the VFP's compare and the move of
+ * its flags to the ARM took a voice's frame many cycles, twice a frame */
+inline bool nonzero(double d)
+{
+    uint64_t bits;
+
+    memcpy(&bits, &d, sizeof bits);
+    return (bits << 1) != 0;
+}
+
 void Sound::voice_frame(Voice &v, float &left, float &right)
 {
-    if (v.position >= v.loop_end) {
+    /* the position past the loop's end, by its whole part: the end is a
+     * whole sample, so the two tests agree */
+    uint32_t at = static_cast<uint32_t>(v.position);
+
+    if (at >= v.loop_end) {
         if (!v.loops || v.loop_end <= v.loop_start) {
             v.on = false;
             return;
@@ -1173,17 +1236,21 @@ void Sound::voice_frame(Voice &v, float &left, float &right)
             v.value = v.loop_value;
             v.quant = v.loop_quant;
         }
+        at = static_cast<uint32_t>(v.position);
     }
     /* the AICA interpolates between the samples around the position. ADPCM
      * decodes the next first, which leaves this one in previous. the sample
      * after a loop's last is its first, as MAME's aica.cpp has it for PCM. a
      * voice with no loop holds its last sample to its end, where MAME ends
      * it a sample sooner */
-    uint32_t at = static_cast<uint32_t>(v.position);
     double frac = v.position - at;
     int32_t a, b;
 
-    if (at + 1 < v.loop_end) {
+    if (at + 1 < v.loop_end && v.format == FORMAT_ADPCM && v.decoded > at + 1) {
+        /* sample's answer where the decoder already stands past at + 1 */
+        b = at + 2 == v.decoded ? v.value : v.previous;
+        a = v.previous;
+    } else if (at + 1 < v.loop_end) {
         b = sample(v, at + 1);
         a = v.format == FORMAT_ADPCM ? v.previous : sample(v, at);
     } else if (v.loops && v.loop_end > v.loop_start) {
@@ -1192,7 +1259,14 @@ void Sound::voice_frame(Voice &v, float &left, float &right)
     } else {
         a = b = sample(v, at);
     }
-    float x = static_cast<float>((a + (b - a) * frac) / 32768.0);
+#ifdef SA_3DS
+    /* in single precision, which the ARM11's VFP takes in fewer cycles */
+    float x = (static_cast<float>(a) + static_cast<float>(b - a) * static_cast<float>(frac)) *
+              (1.0F / 32768.0F);
+#else
+    /* times 2^-15, the same as dividing by 32768 */
+    float x = static_cast<float>((a + (b - a) * frac) * (1.0 / 32768.0));
+#endif
 
     switch (v.phase) {
     case PHASE_ATTACK:
@@ -1221,7 +1295,7 @@ void Sound::voice_frame(Voice &v, float &left, float &right)
     }
     double pitch = 1, lfo_gain = 1;
 
-    if (v.pitch_depth || v.level_depth) {
+    if (nonzero(v.pitch_depth) || nonzero(v.level_depth)) {
         lfo_frame(v, pitch, lfo_gain);
     }
     if (v.filtered) {
@@ -1232,12 +1306,10 @@ void Sound::voice_frame(Voice &v, float &left, float &right)
 
     left += out * v.direct_left;
     right += out * v.direct_right;
-    if (v.send > 0) {
-        if (!effects_bypassed_) {
-            dsp_.send(v.input, static_cast<int32_t>(out * v.send * 32768.0F));
-        }
+    if (!effects_bypassed_ && v.send > 0) {
+        dsp_.send(v.input, static_cast<int32_t>(out * v.send * 32768.0F));
     }
-    v.position += v.step * pitch;
+    v.position += v.step * pitch * RATE_SCALE;
 }
 
 /* an ADX file has a big-endian header, as adx_dcd.c reads one. its blocks
@@ -1402,7 +1474,7 @@ void Sound::stream_frame(Stream &s, float &left, float &right)
     }
     left += left_sample / 32768.0F * s.gain;
     right += right_sample / 32768.0F * s.gain;
-    s.position += s.rate / RATE;
+    s.position += s.rate * RATE_PER;
     while (s.position >= 1.0) {
         s.position -= 1.0;
         s.current[0] = s.following[0];
@@ -1624,9 +1696,253 @@ uint64_t sa3ds_mix_frames, sa3ds_mix_voices, sa3ds_mix_steps;
 }
 #endif
 
+void Sound::set_rate(double hz)
+{
+    RATE = hz;
+    RATE_SCALE = SA_PC_SOUND_RATE / hz;
+    RATE_PER = 1.0 / hz;
+}
+
+double Sound::rate() const
+{
+    return RATE;
+}
+
+#ifdef SA_3DS
+/* voice_frame for count frames, into left and right, where nothing but the
+ * voice's own frames comes between them: an ADPCM voice with no LFO whose
+ * frames all lie short of its loop's end runs its decoder, envelope and
+ * filter in the voice's own registers, the same operations in the same
+ * order. any other takes voice_frame a frame at a time */
+void Sound::voice_block(Voice &v, float *__restrict left, float *__restrict right,
+                        uint32_t count)
+{
+    const double advance = v.step * RATE_SCALE;
+    bool fast = v.format == FORMAT_ADPCM && !nonzero(v.pitch_depth) &&
+                !nonzero(v.level_depth) && v.loop_end > 1 &&
+                v.start + v.loop_end / 2 + 1 < SOUND_MEMORY &&
+                advance >= 0 &&
+                v.position + advance * (count + 1) + 1 < static_cast<double>(v.loop_end) - 1;
+
+    if (!fast) {
+        for (uint32_t k = 0; k < count && v.on; k++) {
+            voice_frame(v, left[k], right[k]);
+        }
+        return;
+    }
+    const uint8_t *memory = memory_ + v.start;
+    double pos = v.position, level = v.level;
+    int phase = v.phase;
+    uint32_t decoded = v.decoded;
+    int32_t value = v.value, quant = v.quant, previous = v.previous;
+    const float gain = v.gain, to_left = v.direct_left, to_right = v.direct_right;
+    const bool filtered = v.filtered;
+    double cutoff = v.cutoff, y1 = v.filter_y1, y2 = v.filter_y2;
+    double fg = v.filter_gain, fb1 = v.filter_b1, fb2 = v.filter_b2;
+    int filter_phase = v.filter_phase, filter_at = v.filter_at;
+    uint32_t k = 0;
+
+    for (; k < count; k++) {
+        uint32_t at = static_cast<uint32_t>(pos);
+        double frac = pos - at;
+
+        while (decoded <= at + 1) {
+            uint32_t n = decoded;
+
+            if (v.loops && n == v.loop_start && !v.loop_saved) {
+                v.loop_value = value;
+                v.loop_quant = quant;
+                v.loop_saved = true;
+            }
+            uint32_t code = memory[n / 2] >> (n & 1 ? 4 : 0) & 15;
+
+            previous = value;
+            adpcm_decode(code, value, quant);
+            decoded++;
+        }
+        int32_t b = at + 2 == decoded ? value : previous;
+        int32_t a = previous;
+        float x = (static_cast<float>(a) + static_cast<float>(b - a) * static_cast<float>(frac)) *
+                  (1.0F / 32768.0F);
+
+        switch (phase) {
+        case PHASE_ATTACK:
+            level -= v.attack;
+            if (level <= 0) {
+                level = 0;
+                phase = PHASE_DECAY1;
+            }
+            break;
+        case PHASE_DECAY1:
+            level += v.decay1;
+            if (level >= v.decay_level) {
+                phase = PHASE_DECAY2;
+            }
+            break;
+        case PHASE_DECAY2:
+            level += v.decay2;
+            break;
+        default:
+            level += v.release;
+            break;
+        }
+        if (level >= LEVELS - 1 && phase != PHASE_ATTACK) {
+            v.on = false;
+            break;
+        }
+        if (filtered) {
+            int fphase = filter_phase > PHASE_RELEASE ? PHASE_RELEASE : filter_phase;
+            double target = v.cutoffs[fphase + 1];
+            double rate = v.filter_rates[fphase];
+
+            if (cutoff < target) {
+                cutoff = cutoff + rate < target ? cutoff + rate : target;
+            } else if (cutoff > target) {
+                cutoff = cutoff - rate > target ? cutoff - rate : target;
+            }
+            if (cutoff == target && fphase < PHASE_DECAY2) {
+                filter_phase++;
+            }
+            int cat = static_cast<int>(cutoff);
+
+            if (cat != filter_at) {
+                double f = filter_f(cat);
+
+                fg = f * f;
+                fb1 = 2 - f * v.damping - f * f;
+                fb2 = 1 - f * v.damping;
+                filter_at = cat;
+            }
+            double y = fg * x + fb1 * y1 - fb2 * y2;
+
+            y = y > 1 ? 1 : y < -1 ? -1 : y;
+            y2 = y1;
+            y1 = y;
+            x = static_cast<float>(y);
+        }
+        float out = x * gain * envelope_gain(level);
+
+        left[k] += out * to_left;
+        right[k] += out * to_right;
+        pos += advance;
+    }
+    v.position = pos;
+    v.level = level;
+    v.phase = phase;
+    v.decoded = decoded;
+    v.value = value;
+    v.quant = quant;
+    v.previous = previous;
+    v.cutoff = cutoff;
+    v.filter_y1 = y1;
+    v.filter_y2 = y2;
+    v.filter_gain = fg;
+    v.filter_b1 = fb1;
+    v.filter_b2 = fb2;
+    v.filter_phase = filter_phase;
+    v.filter_at = filter_at;
+}
+
+/* whether a sequence of port fires anything the frame after one whose tick
+ * is tick: a held note's end, or its next event */
+static bool fires(const Sequence &q, double tick)
+{
+    for (uint32_t i = 0; i < q.holding; i++) {
+        if (tick >= q.held[i].off) {
+            return true;
+        }
+    }
+    return q.playing && tick >= q.next;
+}
+
+/* render where the effects are bypassed, so no voice feeds the DSP frame by
+ * frame: the sequences move a frame at a time as before, and between two
+ * frames where one fires, which they foresee by the same additions their
+ * ticks will take, each voice mixes its run of frames at once. the voices
+ * add into each frame in the same order, so the mix is render's own */
+void Sound::render_blocks(int16_t *out, uint32_t frames)
+{
+    constexpr uint32_t BLOCK = 64;
+    float left[BLOCK], right[BLOCK];
+    uint32_t f = 0;
+
+    while (f < frames) {
+        /* frame f's sequence events, as render takes them */
+        for (uint32_t port = 0; port < PORTS; port++) {
+            if (sequences_[port].playing || sequences_[port].holding) {
+                sequence_frame(port);
+            }
+        }
+        /* the frames after f up to the next that fires */
+        uint32_t n = 1;
+        uint32_t most = frames - f < BLOCK ? frames - f : BLOCK;
+
+        for (uint32_t port = 0; port < PORTS && most > 1; port++) {
+            const Sequence &q = sequences_[port];
+
+            if (!(q.playing || q.holding)) {
+                continue;
+            }
+            double tick = q.tick;
+            uint32_t quiet = 1;
+
+            while (quiet < most && !fires(q, tick)) {
+                if (q.frames > 0) {
+                    tick += 1.0 / q.frames;
+                }
+                quiet++;
+            }
+            most = quiet;
+        }
+        n = most;
+        for (uint32_t j = 1; j < n; j++) {
+            for (uint32_t port = 0; port < PORTS; port++) {
+                if (sequences_[port].playing || sequences_[port].holding) {
+                    sequence_frame(port);
+                }
+            }
+        }
+        memset(left, 0, n * sizeof left[0]);
+        memset(right, 0, n * sizeof right[0]);
+        for (uint32_t i = 0; i < active_voice_count_;) {
+            Voice &v = voices_[active_voices_[i]];
+
+            voice_block(v, left, right, n);
+            sa3ds_mix_voices += n;
+            if (v.on) {
+                i++;
+            } else {
+                active_voice_count_--;
+                memmove(active_voices_ + i, active_voices_ + i + 1,
+                        active_voice_count_ - i);
+            }
+        }
+        for (uint32_t k = 0; k < n; k++) {
+            for (Stream &s : streams_) {
+                if (s.playing) {
+                    stream_frame(s, left[k], right[k]);
+                }
+            }
+            out[2 * (f + k)] = static_cast<int16_t>(
+                clamp16(static_cast<int32_t>(left[k] * MASTER * 32768.0F)));
+            out[2 * (f + k) + 1] = static_cast<int16_t>(
+                clamp16(static_cast<int32_t>(right[k] * MASTER * 32768.0F)));
+        }
+        sa3ds_mix_frames += n;
+        f += n;
+    }
+}
+#endif
+
 void Sound::render(int16_t *out, uint32_t frames)
 {
     drain();
+#ifdef SA_3DS
+    if (effects_bypassed_) {
+        render_blocks(out, frames);
+        return;
+    }
+#endif
     for (uint32_t f = 0; f < frames; f++) {
         float left = 0, right = 0;
 
@@ -1635,12 +1951,19 @@ void Sound::render(int16_t *out, uint32_t frames)
                 sequence_frame(port);
             }
         }
-        for (Voice &v : voices_) {
-            if (v.on) {
-                voice_frame(v, left, right);
+        for (uint32_t i = 0; i < active_voice_count_;) {
+            Voice &v = voices_[active_voices_[i]];
+
+            voice_frame(v, left, right);
 #ifdef SA_3DS
-                sa3ds_mix_voices++;
+            sa3ds_mix_voices++;
 #endif
+            if (v.on) {
+                i++;
+            } else {
+                active_voice_count_--;
+                memmove(active_voices_ + i, active_voices_ + i + 1,
+                        active_voice_count_ - i);
             }
         }
         for (Stream &s : streams_) {

@@ -1,6 +1,8 @@
 /build/
 /orig/*
 !/orig/.gitkeep
+# the US release's disc, its .cue and tracks, for its English voices
+/orig-us
 /tools/wibo-*
 /tools/shc-*
 /tools/llvm

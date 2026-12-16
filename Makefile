@@ -163,7 +163,7 @@ DC_MK_GOALS := $(strip $(DC_GOALS) $(filter tools/sh-elf/% tools/sh4zam/%,$(MAKE
 # a make file under engine/, so make all, check, dc, dc-disc and dc-check read
 # none, and a run that names one of DC_GOALS beside a goal this file is read
 # for reads both sets of rules
-ENGINE_GOALS := $(filter native play 3ds 3ds-% devkitarm engine-% build/engine/% build/3ds/%,$(MAKECMDGOALS))
+ENGINE_GOALS := $(filter native play us 3ds 3ds-% devkitarm engine-% build/engine/% build/3ds/%,$(MAKECMDGOALS))
 # make accept, clean, format, help, lint, review and test compile no object,
 # so they skip tools/deps.py and the objects' .d files, and refresh no tool's
 # stamp
@@ -592,6 +592,9 @@ pc:
 
 ## play the native game from Emerald Coast's start, in a window
 play:
+
+## write the US release's English voices and text from orig-us/'s .cue, in build/us/
+us:
 
 ## check the engine's C ABI, and run the engine's tests
 engine-test:

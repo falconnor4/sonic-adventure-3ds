@@ -85,6 +85,10 @@ REPLAY_TESTED := engine/pc/disc.cpp engine/pc/pvr.cpp engine/pc/ninja.cpp engine
 build/engine/tests/replay: engine/tests/replay.cpp $(REPLAY_TESTED) $(REPLAY_DEPS)
 	$(Q)mkdir -p $(@D)
 	$(Q)$(CXX) $(ENGINE_CXXFLAGS) -I$(ENGINE_INCLUDE) -Iengine/sa1 -Iengine/pc -o $@ $< $(REPLAY_TESTED)
+# the 3DS scene's optional scratch lists, with synthetic geometry on the host
+build/engine/tests/scene-scratch: engine/tests/scene_scratch.cpp engine/pc/scene.cpp engine/pc/ninja.cpp $(REPLAY_DEPS)
+	$(Q)mkdir -p $(@D)
+	$(Q)$(CXX) $(ENGINE_CXXFLAGS) -DSA_3DS=1 -I$(ENGINE_INCLUDE) -Iengine/sa1 -Iengine/pc -o $@ $< engine/pc/scene.cpp engine/pc/ninja.cpp
 # and the PC backend's resources and pictures, with SA1's client feeding it,
 # over a raster of the test's own, which needs no device. Its client takes
 # textures from two files the test writes under TMPDIR and removes
@@ -155,7 +159,8 @@ build/engine/abi/capture.ok: $(ENGINE_CC)
 build/engine/abi/capture-sh4.ok: $(ENGINE_SH4_CC)
 build/engine/abi/capture.ok:
 	$(Q)mkdir -p $(@D)
-	$(Q)$(CC) $(ENGINE_CFLAGS) -I$(ENGINE_INCLUDE) -Iengine/sa1 -x c -fsyntax-only $<
+	@# a syntax check links nothing, where Nix's compilers add the linker's flags
+	$(Q)$(CC) $(ENGINE_CFLAGS) -Wno-unused-command-line-argument -I$(ENGINE_INCLUDE) -Iengine/sa1 -x c -fsyntax-only $<
 	$(Q)touch $@
 build/engine/abi/capture-sh4.ok:
 	$(Q)mkdir -p $(@D)
@@ -163,11 +168,12 @@ build/engine/abi/capture-sh4.ok:
 		-x c -fsyntax-only $<
 	$(Q)touch $@
 engine-test: engine-test-replay
-engine-test-replay: build/engine/tests/replay build/engine/tests/pictures build/engine/tests/device \
+engine-test-replay: build/engine/tests/replay build/engine/tests/scene-scratch build/engine/tests/pictures build/engine/tests/device \
 		build/engine/tests/blend build/engine/tests/sound build/engine/abi/capture.ok \
 		$(if $(ENGINE_SH4),build/engine/abi/capture-sh4.ok) \
 		$(if $(SDL3_LIBS),build/engine/tests/input)
 	$(Q)build/engine/tests/replay
+	$(Q)build/engine/tests/scene-scratch
 	$(Q)build/engine/tests/pictures
 	$(Q)$(DEVICE_RUN) build/engine/tests/device
 	$(Q)build/engine/tests/blend

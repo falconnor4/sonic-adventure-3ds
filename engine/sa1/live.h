@@ -35,9 +35,17 @@ enum sa1_live_how {
 extern NJS_VECTOR sa1_live_light;
 extern const Uint32 *sa1_live_palette;
 /* the palettes as sa_sa1.h lays them out, then the offset colors of an
- * unlit material's points. the layer defines them */
+ * unlit material's points. the layer defines them, where the game's own
+ * layout places them on 4 alone: x86-64's compilers would take an array
+ * this large to lie on 16, and compare it in SSE's aligned loads */
+#if defined(__GNUC__) || defined(__clang__)
+extern Uint32
+    sa1_live_colors[SA_PALETTES * SA_PALETTE_ENTRIES * 2 + SA_UNLIT_OFFSETS]
+    __attribute__((aligned(4)));
+#else
 extern Uint32
     sa1_live_colors[SA_PALETTES * SA_PALETTE_ENTRIES * 2 + SA_UNLIT_OFFSETS];
+#endif
 
 /* an sa_draw_live's state: how the draw goes, SA1_LIVE_* */
 struct sa1_live_state {

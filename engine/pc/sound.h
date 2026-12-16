@@ -205,6 +205,10 @@ public:
      * them in time leaves them out rather than let the sound break up. the
      * voices' sends to the DSP go nowhere meanwhile */
     void bypass_effects(bool bypass) { effects_bypassed_ = bypass; }
+    /* mix at hz rather than SA_PC_SOUND_RATE, before the first note: the
+     * effects, which the AICA runs at its own rate, should stay bypassed */
+    void set_rate(double hz);
+    double rate() const;
     bool effects_bypassed() const { return effects_bypassed_; }
 
 private:
@@ -228,6 +232,11 @@ private:
     int32_t sample(Voice &voice, uint32_t at);
     int32_t loop_first(Voice &voice);
     void voice_frame(Voice &voice, float &left, float &right);
+#ifdef SA_3DS
+    void voice_block(Voice &voice, float *__restrict left, float *__restrict right,
+                     uint32_t count);
+    void render_blocks(int16_t *out, uint32_t frames);
+#endif
     void stream_frame(Stream &stream, float &left, float &right);
     bool stream_take(Stream &stream, int16_t *out);
     bool stream_decode(Stream &stream);
@@ -255,6 +264,11 @@ private:
     Sequence sequences_[PORTS] = {};
     float port_gain_[PORTS] = {}; /* 1 from create() */
     Voice voices_[VOICES] = {};
+    /* Indices of on voices, in original slot order. Only the render thread
+     * changes them: note_on inserts, voice_frame retires, silence clears. */
+    uint8_t active_voices_[VOICES] = {};
+    uint32_t active_voice_count_ = 0;
+    void activate_voice(Voice &voice);
     Channel channels_[PORTS][CHANNELS] = {};
     Stream streams_[STREAMS] = {};
     /* the DSP, the fx programs and outputs banks, and each output's level,

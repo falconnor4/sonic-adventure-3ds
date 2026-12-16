@@ -28,6 +28,12 @@ $(call check_host,$(firstword $(CC)) $(firstword $(CXX)))
 # gives, as the Makefile's record of CC holds its command, and each object or
 # program a compiler builds depends on that compiler's record
 ENGINE_CC  := build/engine/cc.txt
+# The SDK's headers, after the host's: the SDK holds a C library's own, and
+# Nix's compilers add the host's with -idirafter too, after a command's own,
+# so a command names the host's directory ahead of the SDK's
+HOST_LIBC   := $(patsubst %/stdio.h,%,$(firstword $(filter %/stdio.h,$(shell \
+	$(CC) -xc -M -include stdio.h /dev/null 2>/dev/null))))
+SDK_HEADERS := $(addprefix -idirafter ,$(HOST_LIBC)) -idirafter sdk/include
 ENGINE_CXX := build/engine/c++.txt
 $(call record,$(ENGINE_CC),$(CC) $(shell $(CC) --version 2> /dev/null))
 $(call record,$(ENGINE_CXX),$(CXX) $(shell $(CXX) --version 2> /dev/null))
@@ -73,7 +79,7 @@ build/engine/tests/pace: $(PACE_TESTED) src/system/port.h src/system/frame.h src
 		engine/dc/dreamcast.h engine/dc/sa_dc.h $(ENGINE_INCLUDE)/sa_engine.h engine/engine.mk $(ENGINE_CC)
 	$(Q)mkdir -p $(@D)
 	$(Q)$(CC) -std=gnu17 -Wall -Wextra -Werror -DNONMATCHING -I$(ENGINE_INCLUDE) -Iengine/dc -Isrc \
-		-idirafter sdk/include -o $@ $(PACE_TESTED)
+		$(SDK_HEADERS) -o $@ $(PACE_TESTED)
 engine-test: engine-pace
 engine-pace: build/engine/tests/pace
 	$(Q)build/engine/tests/pace
@@ -92,7 +98,7 @@ build/engine/tests/save: $(SAVE_TESTED) src/save/save.h src/save/card.h src/save
 		sdk/include/sg_xpt.h sdk/include/shinobi.h sdk/include/machine.h engine/dc/dreamcast.h engine/engine.mk \
 		$(ENGINE_CC)
 	$(Q)mkdir -p $(@D)
-	$(Q)$(CC) -std=gnu17 -Wall -Wextra -Werror -Wno-unused-variable -DNONMATCHING -Isrc -idirafter sdk/include \
+	$(Q)$(CC) -std=gnu17 -Wall -Wextra -Werror -Wno-unused-variable -DNONMATCHING -Isrc $(SDK_HEADERS) \
 		-o $@ $(SAVE_TESTED)
 engine-test: engine-save
 engine-save: build/engine/tests/save
@@ -116,7 +122,7 @@ TEXTURE_OBJ := $(TEXTURE_TESTED:%.c=build/engine/tests/texture-obj/%.o)
 $(TEXTURE_OBJ): build/engine/tests/texture-obj/%.o: %.c engine/engine.mk $(ENGINE_CC)
 	$(Q)mkdir -p $(@D)
 	$(Q)$(CC) -std=gnu17 -Wall -Wextra -Werror -Wno-unused-variable -fno-pie -DNONMATCHING -Isrc -Imodules \
-		-idirafter sdk/include -MD -MP -MF $(@:.o=.d) -c -o $@ $<
+		$(SDK_HEADERS) -MD -MP -MF $(@:.o=.d) -c -o $@ $<
 -include $(TEXTURE_OBJ:.o=.d)
 build/engine/tests/texture: $(TEXTURE_OBJ)
 	$(Q)$(CC) -no-pie -Wl,--unresolved-symbols=ignore-all -o $@ $^

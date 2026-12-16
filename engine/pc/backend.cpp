@@ -480,11 +480,29 @@ void sleep_until(uint64_t time_ns)
 {
     timespec t;
 
+#ifdef __APPLE__
+    /* Darwin has no clock_nanosleep: recheck the monotonic deadline after
+     * a relative sleep, including one interrupted by a signal */
+    for (;;) {
+        uint64_t now = now_ns();
+
+        if (now >= time_ns) {
+            return;
+        }
+        uint64_t left = time_ns - now;
+        t.tv_sec = static_cast<time_t>(left / 1000000000U);
+        t.tv_nsec = static_cast<long>(left % 1000000000U);
+        if (nanosleep(&t, nullptr) != 0 && errno != EINTR) {
+            return;
+        }
+    }
+#else
     t.tv_sec = static_cast<time_t>(time_ns / 1000000000U);
     t.tv_nsec = static_cast<long>(time_ns % 1000000000U);
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, nullptr) ==
            EINTR) {
     }
+#endif
 }
 
 /* show what is due by until, each at its time. UINT64_MAX shows all now */

@@ -23,6 +23,11 @@ sa_pc_client *sa_pc_client_create(sa_engine *engine, const char *const *roots);
  * a record the engine refused is counted in sa_pc_client_report */
 enum { SA_PC_ENDED = 2, SA_PC_QUIT = 3 };
 sa_result sa_pc_client_record(sa_pc_client *client, const void *record);
+/* Borrow a retained inline mesh's original bytes, or null with *bytes zero.
+ * The loan lasts until the next client record or destroy call. The caller
+ * must exclude concurrent client mutation; this makes no resource or copy. */
+const uint8_t *sa_pc_client_mesh_bytes(sa_pc_client *client, uint32_t mesh,
+                                      uint32_t *bytes);
 /* print what the client saw: its failures and its totals */
 void sa_pc_client_report(sa_pc_client *client);
 /* call it between pictures, while its engine lives. it releases all the

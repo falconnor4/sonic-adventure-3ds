@@ -838,6 +838,24 @@ int twins()
                         !textures.load(disc, 80, "other", third, image, why))) {
         failed = 60;
     }
+    /* the serialized index preserves file selection, and its paths survive
+     * a copy after the original index has gone */
+    const std::string saved = made + "/index.bin";
+    pc::Textures restored;
+
+    if (failed == 0 && (!textures.write_index(saved) || !restored.read_index(saved) ||
+                       restored.count() != textures.count())) {
+        failed = 61;
+    }
+    pc::Textures copied = restored;
+    restored = pc::Textures{};
+    if (failed == 0 &&
+        (!copied.load(disc, 79, "twin", second, image, why) || image.rgba != clear ||
+         !copied.load(disc, 79, "twin", first, image, why) || image.rgba != white ||
+         !copied.load(disc, 80, "other", third, image, why) || image.rgba != white)) {
+        failed = 61;
+    }
+    unlink(saved.c_str());
     unlink((made + "/DIR/A.PVM").c_str());
     unlink((made + "/DIR/B.PVM").c_str());
     unlink((made + "/DIR/C.PVM").c_str());

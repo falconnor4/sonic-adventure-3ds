@@ -252,3 +252,9 @@ The PC keeps the game's VMU data in files. From the game's point of view, storag
 | `make native` | A headless run of the native game for a fixed count of frames |
 | `make engine-test` | The ABI, runtime, numeric and backend tests |
 | `make accept` | Every gate a change must pass, recorded in `build/accept.txt` |
+
+On macOS, `gmake engine-sa1` builds the adapter fixture as an x86-64 image
+with its statics below 4 GiB, so the fixture's SH-4 pointers and fixed
+register mappings work. Apple Silicon needs Rosetta for this test. The
+test still uses the native slice's `marks.py` and `refs.py` passes; neither
+the native game nor the other host tests change architecture.

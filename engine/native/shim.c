@@ -297,9 +297,16 @@ const struct peripheral *njGetPeripheral(uint32_t port)
  * is free. a search gives it for an index no record holds. the game so
  * reads zeros there, never another texture's record */
 #define PVM_NAME_SIZE 28
+#ifdef SA_3DS
+/* the 3DS's: the stages held at most 864 records at once (Azahar), and
+ * 16384 took 1.3 MB of an Old 3DS's 64 */
+#define TEXTURE_RECORDS 4096
+#define TEXTURE_CHAINS 1024
+#else
 #define TEXTURE_RECORDS 16384
 /* a chain averages four records where every record is held */
 #define TEXTURE_CHAINS 4096
+#endif
 
 struct texname {
     void *filename;

@@ -40,6 +40,14 @@ def up(n, to=ALIGN):
     return (n + to - 1) & ~(to - 1)
 
 
+def reads_its_head(program):
+    """whether the shim writes a head over the start of program's image as
+    it decodes (engine/native/shim.c's prs_decompress): ADVERTISE's and
+    SUMMARY's tables of entries and each event's head. the game reads those
+    words in the image's place, so the program's data lies elsewhere"""
+    return program in ('advertise', 'summary') or program.startswith('ev')
+
+
 def sections(path):
     """the sizes of path's sections, by name"""
     out = subprocess.run([os.environ.get('SIZE', 'size'), '-A', str(path)], capture_output=True, text=True,
@@ -70,33 +78,66 @@ def main():
     for p in programs:
         s = sections(where / f'program-{p}.o')
         sizes[p] = (s.get(f'sa1_data_{p}', 0), s.get(f'sa1_bss_{p}', 0))
-    lines = ['\t/* the programs\' regions, one for each origin of the Dreamcast\'s, which',
-             '\t   the loader\'s reads fill as on the console */',
+    # a program whose data and bss fit the interval the contract gives its
+    # image lies at its own origin in the game's RAM, as the console's does:
+    # no image live with it reaches there. the RAM's base is the Dreamcast's
+    # 0x0c000000 moved to ram. the rest keep a region past the image's bss
+    in_ram = {p for p in programs if not reads_its_head(p) and
+              up(sizes[p][0]) + up(sizes[p][1]) <= contract.lengths.get(p, 0)}
+    base = int(ram, 0)
+    lines = ['\t/* the programs\' regions, one for each origin of the Dreamcast\'s that',
+             '\t   holds a program the game\'s RAM can\'t, which the loader\'s reads fill',
+             '\t   as on the console */',
              f'\t. = ALIGN({ALIGN});', '\t__sa1_programs = .;']
     placed = []
     at = 0
     for origin, members in sorted(groups.items()):
-        room = max(up(sizes[p][0]) + up(sizes[p][1]) for p in members)
-        placed.append((origin, at, room, members))
-        at += up(room)
+        kept = [p for p in members if p not in in_ram]
+        if kept:
+            room = max(up(sizes[p][0]) + up(sizes[p][1]) for p in kept)
+            placed.append((origin, f'__sa1_programs + {at:#x}', room, kept))
+            at += up(room)
+        if len(kept) < len(members):
+            placed.append((origin, f'{base + (origin - 0x0c000000):#x}', None,
+                           [p for p in members if p in in_ram]))
     lines.append(f'\t.sa1_programs (NOLOAD) : {{ . += {at:#x}; }} : data')
     lines.append('\t__sa1_programs_end = .;')
     stored = FILE_BASE
-    for origin, offset, room, members in placed:
-        lines.append(f'\t/* the region of origin {origin:#010x}: {room} bytes, {len(members)} programs */')
+    for origin, address, room, members in placed:
+        if room is None:
+            lines.append(f'\t/* origin {origin:#010x} in the game\'s RAM: {len(members)} programs */')
+        else:
+            lines.append(f'\t/* the region of origin {origin:#010x}: {room} bytes, {len(members)} programs */')
         for p in members:
             data, bss = sizes[p]
-            lines.append(f'\tsa1_data_{p} __sa1_programs + {offset:#x} : AT({stored:#x}) '
+            lines.append(f'\tsa1_data_{p} {address} : AT({stored:#x}) '
                          f'{{ KEEP(*(sa1_data_{p})) }} : programs')
             lines.append(f'\tsa1_bss_{p} ALIGN(ADDR(sa1_data_{p}) + SIZEOF(sa1_data_{p}), {ALIGN}) (NOLOAD) : '
                          f'AT({stored + up(data, 0x10):#x}) {{ *(sa1_bss_{p}) }} : programs')
             stored += up(data, 0x10)
     lines.append('\t. = __sa1_programs_end;')
+    # Boot headers, the overlay library table and the original stack are
+    # below 64 KiB. 1ST_READ.BIN itself is compiled into the native image,
+    # not read into its old executable range. Keep every other fixed owner,
+    # every RAM-resident program, and the native task heap at its address.
+    base = int(ram, 0)
+    low_end = memory.RAM + 0x10000
+    starts = [memory.physical(area.start) for area in contract.areas.values()
+              if memory.physical(area.end) > low_end]
+    starts += [memory.physical(contract.origins[p]) for p in programs
+               if p != '1st_read']
+    high = base + max(0x10000, min(starts) - memory.RAM)
+    lines += [f'\t__game_ram_low_end = {base + 0x10000:#x};',
+              f'\t__game_ram_end = {base + 0x1000000:#x};',
+              f'\t__game_ram_high_start = MAX(__game_ram_low_end, '
+              f'MIN(heap_arena, {high:#x}) & ~0xfff);',
+              '\tASSERT(__game_ram_high_start < __game_ram_end, "game RAM bounds")']
     text = Path(template).read_text().replace('@RAM@', ram)
     if '@PROGRAMS@' not in text:
         sys.exit(f'{template}: no @PROGRAMS@ line')
     Path(out).write_text(text.replace('@PROGRAMS@', '\n'.join(lines)))
-    print(f'{out}: {len(programs)} programs in {len(placed)} regions, {at} bytes')
+    print(f'{out}: {len(programs)} programs, {len(in_ram)} at their origins in the game\'s RAM and '
+          f'the rest in {sum(1 for x in placed if x[2] is not None)} regions of {at} bytes')
 
 
 if __name__ == '__main__':

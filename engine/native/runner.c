@@ -68,6 +68,7 @@ static const unsigned long devices[][2] = {
 
 const char *native_disc;
 int native_target_stage = -1, native_target_act;
+int native_target_character = -1;
 struct sa_engine *native_engine;
 /* the disc the settings name */
 static const char *settings_disc;
@@ -357,8 +358,23 @@ static void fix_addresses(char **argv)
 }
 #endif
 
+/* the settings' lines for the disc: "disc DIR", "us DIR", the US release's
+ * files as engine/tools/usdisc.py writes them, "voices english" or
+ * "voices japanese", and "text english" or "text japanese" */
 static int take_disc(const char *name, const char *value)
 {
+    if (strcmp(name, "us") == 0) {
+        native_disc_extra = native_memory(strdup(value), "the settings' US files");
+        return value[0] ? 1 : -1;
+    }
+    if (strcmp(name, "voices") == 0 || strcmp(name, "text") == 0) {
+        if (strcmp(value, "english") != 0 && strcmp(value, "japanese") != 0) {
+            return -1;
+        }
+        *(name[0] == 'v' ? &native_voices_english : &native_text_english) =
+            strcmp(value, "english") == 0;
+        return 1;
+    }
     if (strcmp(name, "disc") != 0) {
         return 0;
     }
@@ -510,6 +526,11 @@ int main(int argc, char **argv)
     }
     native_disc =
         front ? settings_disc ? settings_disc : NATIVE_BUILD_DISC : argv[1];
+#ifdef NATIVE_BUILD_US
+    if (native_disc_extra == NULL) {
+        native_disc_extra = NATIVE_BUILD_US;
+    }
+#endif
     if (!(first = native_disc_file("1ST_READ.BIN"))) {
         snprintf(words, sizeof words,
                  "no disc at %s: %s%s names the directory that holds the "
