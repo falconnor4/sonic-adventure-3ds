@@ -7,6 +7,10 @@
 #include "draw/draw.h"
 #include "hud/board.h"
 #include "hud/hud.h"
+#ifdef SA3DS_MARKET
+#include "progress/demo.h"
+#include "progress/recorder.h"
+#endif
 #include "hud/overlay.h"
 #include "main.h"
 #include "minicart/score.h"
@@ -2582,6 +2586,13 @@ static void score_act_step(struct task *task)
     }
     switch (work->mode) {
     case ACT_INIT:
+#ifdef SA3DS_MARKET
+        {
+            extern void market_credit(int count);
+            if (!demo_playing && !recording_on && stage_current < STAGE_ACTION_LAST)
+                market_credit(ring_count());
+        }
+#endif
         work->wait = 180;
         work->bonus1 = points_bonus();
         stage = stage_get_stage_act() >> 8;

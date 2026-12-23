@@ -13,6 +13,8 @@
 
 #include "load_stats.h"
 #include "texels.h"
+extern "C" const char *native_disc_extra;
+extern "C" int native_text_english;
 
 /* a texture's load's step, which the 3DS's watchdog reports (front.c) */
 extern "C" volatile int sa3ds_texture_step;
@@ -71,6 +73,22 @@ void Client::release(sa_handle &handle)
 
 /* the runtime refuses a list that names a released texture, so each list
  * naming texture goes with it */
+void Client::clear_caches()
+{
+    for (MeshSlot &s : mesh_cache) {
+        s.id = SA_CAP_NONE;
+        s.mesh = nullptr;
+    }
+    for (HandleSlot &s : mat_cache) {
+        s.id = SA_CAP_NONE;
+        s.handle = SA_NULL;
+    }
+    for (HandleSlot &s : tex_cache) {
+        s.id = SA_CAP_NONE;
+        s.handle = SA_NULL;
+    }
+}
+
 void Client::release_lists_of(uint32_t texture)
 {
     for (auto &entry : names.material_lists) {
@@ -82,6 +100,11 @@ void Client::release_lists_of(uint32_t texture)
         for (const sa_cap_material &m : list.materials) {
             if (m.texture == texture) {
                 release(list.handle);
+                HandleSlot &slot = mat_cache[entry.first & (MAT_CACHE_SIZE - 1)];
+                if (slot.id == entry.first) {
+                    slot.id = SA_CAP_NONE;
+                    slot.handle = SA_NULL;
+                }
                 break;
             }
         }
@@ -90,6 +113,7 @@ void Client::release_lists_of(uint32_t texture)
 
 void Client::evict()
 {
+    clear_caches();
     for (auto &entry : names.material_lists) {
         release(entry.second.handle);
     }
@@ -117,6 +141,11 @@ void Client::age_meshes()
         if (m.handle != SA_NULL && picture.picture - m.drawn > MESH_KEEP) {
             release(m.handle);
             m.tried = false;
+            MeshSlot &slot = mesh_cache[entry.first & (MESH_CACHE_SIZE - 1)];
+            if (slot.id == entry.first) {
+                slot.id = SA_CAP_NONE;
+                slot.mesh = nullptr;
+            }
         }
     }
 }
@@ -147,6 +176,12 @@ void Client::events()
 
 bool Client::mesh(uint32_t id, Mesh *&out)
 {
+    MeshSlot &slot = mesh_cache[id & (MESH_CACHE_SIZE - 1)];
+
+    if (slot.id == id && slot.mesh != nullptr && slot.mesh->tried) {
+        out = slot.mesh;
+        return out->ok;
+    }
     auto found = names.meshes.find(id);
 
     if (found == names.meshes.end()) {
@@ -156,6 +191,10 @@ bool Client::mesh(uint32_t id, Mesh *&out)
 
     out = &m;
     if (m.tried) {
+        if (m.ok) {
+            slot.id = id;
+            slot.mesh = &m;
+        }
         return m.ok;
     }
     m.tried = true;
@@ -163,23 +202,30 @@ bool Client::mesh(uint32_t id, Mesh *&out)
         failures["a mesh whose record holds no model"]++;
         return false;
     }
-    Model model;
+    std::vector<uint8_t> bytes;
     std::string why;
-    m.ok = ninja_model(m.bytes, SA_CAP_INLINE_BASE, 0, model, why);
+
+    m.ok = ninja_to_mesh_bytes(m.bytes, SA_CAP_INLINE_BASE, 0, bytes, why);
     if (!m.ok) {
         failures[why]++;
         return false;
     }
-    std::vector<uint8_t> bytes;
-
-    mesh_bytes(model, bytes);
     m.handle = make(SA_KIND_MESH, SA_FORMAT_MESH, std::move(bytes));
     m.ok = m.handle != SA_NULL;
+    if (m.ok) {
+        slot.id = id;
+        slot.mesh = &m;
+    }
     return m.ok;
 }
 
 sa_handle Client::texture(uint32_t id)
 {
+    HandleSlot &slot = tex_cache[id & (TEX_CACHE_SIZE - 1)];
+
+    if (slot.id == id && slot.handle != SA_NULL) {
+        return slot.handle;
+    }
     auto found = names.textures.find(id);
 
     if (found == names.textures.end()) {
@@ -222,11 +268,20 @@ sa_handle Client::texture(uint32_t id)
             failures[why]++;
         }
     }
+    if (t.handle != SA_NULL) {
+        slot.id = id;
+        slot.handle = t.handle;
+    }
     return t.handle;
 }
 
 sa_handle Client::materials(uint32_t id)
 {
+    HandleSlot &slot = mat_cache[id & (MAT_CACHE_SIZE - 1)];
+
+    if (slot.id == id && slot.handle != SA_NULL) {
+        return slot.handle;
+    }
     auto found = names.material_lists.find(id);
 
     if (found == names.material_lists.end()) {
@@ -234,6 +289,8 @@ sa_handle Client::materials(uint32_t id)
     }
     MaterialList &list = found->second;
     if (list.handle != SA_NULL) {
+        slot.id = id;
+        slot.handle = list.handle;
         return list.handle;
     }
     std::vector<uint8_t> bytes(list.materials.size() * sizeof(sa_material));
@@ -258,12 +315,42 @@ sa_handle Client::materials(uint32_t id)
         memcpy(bytes.data() + i * sizeof m, &m, sizeof m);
     }
     list.handle = make(SA_KIND_MATERIAL, SA_FORMAT_MATERIALS, std::move(bytes));
+    if (list.handle != SA_NULL) {
+        slot.id = id;
+        slot.handle = list.handle;
+    }
     return list.handle;
 }
 
 void Client::shade(uint32_t id)
 {
-    if (shades_given.insert(id).second) {
+    if (id == last_shade_id) {
+        return;
+    }
+    bool novel = true;
+
+    if (shade_seen_count <= 256 && shades_given.empty()) {
+        for (uint32_t i = 0; i < shade_seen_count; i++) {
+            if (shade_seen[i] == id) {
+                novel = false;
+                break;
+            }
+        }
+        if (novel) {
+            if (shade_seen_count < 256) {
+                shade_seen[shade_seen_count++] = id;
+            } else {
+                for (uint32_t i = 0; i < shade_seen_count; i++) {
+                    shades_given.insert(shade_seen[i]);
+                }
+                shades_given.insert(id);
+            }
+        }
+    } else {
+        novel = shades_given.insert(id).second;
+    }
+    last_shade_id = id;
+    if (novel) {
         auto found = names.shades.find(id);
 
         if (found == names.shades.end()) {
@@ -390,11 +477,13 @@ void Client::draw(const sa_draw &d)
     Mesh *m = nullptr;
 
     counts.draws++;
+#ifndef SA_3DS
     /* only a task's serial, with neither bit set, can name a dead task */
     if ((d.instance & (SA_INSTANCE_UNOWNED | SA_INSTANCE_SCENE)) == 0 &&
         d.instance <= newest && alive.count(d.instance) == 0) {
         counts.dead++;
     }
+#endif
     if (!mesh(d.mesh, m)) {
         counts.unmade++;
         return;
@@ -430,20 +519,21 @@ void Client::sprite(const sa_sprite &s)
 void Client::triangles(const sa_triangles &t, const uint8_t *points)
 {
     sa_triangles out = t;
-    std::vector<sa_point> copy(sa_triangles_points(t.form, t.count));
+    uint32_t n = sa_triangles_points(t.form, t.count);
 
     /* a list of no points draws nothing, and the engine would refuse it.
      * the readout writes one for each line it has nothing to print on */
-    if (copy.empty()) {
+    if (n == 0) {
         return;
     }
-    memcpy(copy.data(), points, copy.size() * sizeof(sa_point));
+    tri_scratch.resize(n);
+    memcpy(tri_scratch.data(), points, n * sizeof(sa_point));
     out.head.kind = SA_REC_TRIANGLES;
     out.texture = t.flags & SA_TRIANGLES_TEXTURE ? texture(t.texture) : SA_NULL;
     if ((t.flags & SA_TRIANGLES_TEXTURE) && out.texture == SA_NULL) {
         counts.untextured++;
     }
-    if (sa_present_triangles(engine, &out, copy.data()) != SA_OK) {
+    if (sa_present_triangles(engine, &out, tri_scratch.data()) != SA_OK) {
         counts.refused++;
     }
 }
@@ -463,6 +553,11 @@ void Client::load(const sa_cap_life &life)
 void Client::free_one(const sa_cap_life &life)
 {
     if (life.kind == SA_KIND_TEXTURE) {
+        HandleSlot &tslot = tex_cache[life.id & (TEX_CACHE_SIZE - 1)];
+        if (tslot.id == life.id) {
+            tslot.id = SA_CAP_NONE;
+            tslot.handle = SA_NULL;
+        }
         auto found = names.textures.find(life.id);
 
         if (found != names.textures.end()) {
@@ -471,6 +566,11 @@ void Client::free_one(const sa_cap_life &life)
             names.textures.erase(found);
         }
     } else if (life.kind == SA_KIND_MATERIAL) {
+        HandleSlot &mslot = mat_cache[life.id & (MAT_CACHE_SIZE - 1)];
+        if (mslot.id == life.id) {
+            mslot.id = SA_CAP_NONE;
+            mslot.handle = SA_NULL;
+        }
         auto found = names.material_lists.find(life.id);
 
         if (found != names.material_lists.end()) {
@@ -483,6 +583,11 @@ void Client::free_one(const sa_cap_life &life)
         names.shades.erase(life.id);
         names.lights.erase(life.id);
     } else {
+        MeshSlot &slot = mesh_cache[life.id & (MESH_CACHE_SIZE - 1)];
+        if (slot.id == life.id) {
+            slot.id = SA_CAP_NONE;
+            slot.mesh = nullptr;
+        }
         auto found = names.meshes.find(life.id);
 
         if (found != names.meshes.end()) {
@@ -536,32 +641,34 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
     /* the fewest bytes each record holds, which a newer capture may follow
      * with more. a picture's record may stop before clear_right, as a
      * draw's may before view */
-    static const std::map<uint16_t, uint32_t> sizes = {
-        {SA_CAP_MESH, sizeof(sa_cap_mesh)},
-        {SA_CAP_TEXTURE, sizeof(sa_cap_texture)},
-        {SA_CAP_TEXELS, sizeof(sa_cap_texels)},
-        {SA_CAP_MATERIAL, sizeof(sa_cap_material)},
-        {SA_CAP_MATERIALS, sizeof(sa_cap_materials)},
-        {SA_CAP_PALETTES, sizeof(sa_cap_palettes)},
-        {SA_CAP_PICTURE, offsetof(sa_cap_picture, clear_right)},
-        {SA_REC_SHADE, sizeof(sa_shade)},
-        {SA_REC_LIGHTS, sizeof(sa_lights)},
-        {SA_REC_DRAW, offsetof(sa_draw, view)},
-        {SA_REC_VIEW, sizeof(sa_picture_view)},
-        {SA_CAP_SPRITE, sizeof(sa_sprite)},
-        {SA_CAP_TRIANGLES, sizeof(sa_triangles)},
-        {SA_CAP_LOAD, sizeof(sa_cap_life)},
-        {SA_CAP_FREE, sizeof(sa_cap_life)},
-        {SA_CAP_END, sizeof(sa_cap_end)},
-        {SA_CAP_SCENE, sizeof(sa_scene)},
-        {SA_CAP_SCENE_END, sizeof(sa_cap_scene_end)},
-        {SA_CAP_SCENE_ENDED, sizeof(sa_scene)},
-        {SA_CAP_SCENE_LIGHTING, sizeof(sa_lighting)},
-        {SA_REC_TASK_CREATE, sizeof(sa_task_create)},
-        {SA_REC_TASK_DESTROY, sizeof(sa_task_destroy)}};
-    auto need = sizes.find(head.kind);
+    uint32_t need = 0;
 
-    if (need != sizes.end() && head.size < need->second) {
+    switch (head.kind) {
+    case SA_CAP_MESH: need = sizeof(sa_cap_mesh); break;
+    case SA_CAP_TEXTURE: need = sizeof(sa_cap_texture); break;
+    case SA_CAP_TEXELS: need = sizeof(sa_cap_texels); break;
+    case SA_CAP_MATERIAL: need = sizeof(sa_cap_material); break;
+    case SA_CAP_MATERIALS: need = sizeof(sa_cap_materials); break;
+    case SA_CAP_PALETTES: need = sizeof(sa_cap_palettes); break;
+    case SA_CAP_PICTURE: need = offsetof(sa_cap_picture, clear_right); break;
+    case SA_REC_SHADE: need = sizeof(sa_shade); break;
+    case SA_REC_LIGHTS: need = sizeof(sa_lights); break;
+    case SA_REC_DRAW: need = offsetof(sa_draw, view); break;
+    case SA_REC_VIEW: need = sizeof(sa_picture_view); break;
+    case SA_CAP_SPRITE: need = sizeof(sa_sprite); break;
+    case SA_CAP_TRIANGLES: need = sizeof(sa_triangles); break;
+    case SA_CAP_LOAD: need = sizeof(sa_cap_life); break;
+    case SA_CAP_FREE: need = sizeof(sa_cap_life); break;
+    case SA_CAP_END: need = sizeof(sa_cap_end); break;
+    case SA_CAP_SCENE: need = sizeof(sa_scene); break;
+    case SA_CAP_SCENE_END: need = sizeof(sa_cap_scene_end); break;
+    case SA_CAP_SCENE_ENDED: need = sizeof(sa_scene); break;
+    case SA_CAP_SCENE_LIGHTING: need = sizeof(sa_lighting); break;
+    case SA_REC_TASK_CREATE: need = sizeof(sa_task_create); break;
+    case SA_REC_TASK_DESTROY: need = sizeof(sa_task_destroy); break;
+    default: break;
+    }
+    if (head.size < need) {
         return SA_ERR_INVALID;
     }
     switch (head.kind) {
@@ -571,6 +678,11 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
         Mesh &mesh = names.meshes[m.mesh];
         if (m.format == SA_MESH_NINJA_INLINE) {
             mesh.bytes.assign(body + sizeof m, body + head.size);
+        }
+        MeshSlot &slot = mesh_cache[m.mesh & (MESH_CACHE_SIZE - 1)];
+        if (slot.id == m.mesh) {
+            slot.id = SA_CAP_NONE;
+            slot.mesh = nullptr;
         }
         most(totals.meshes_most, names.meshes.size());
         break;
@@ -583,6 +695,11 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
         texture.file = t.file;
         texture.name.assign(t.name, strnlen(t.name, sizeof t.name));
         texture.texels.clear();
+        HandleSlot &tslot = tex_cache[t.texture & (TEX_CACHE_SIZE - 1)];
+        if (tslot.id == t.texture) {
+            tslot.id = SA_CAP_NONE;
+            tslot.handle = SA_NULL;
+        }
         most(totals.textures_most, names.textures.size());
         break;
     }
@@ -591,6 +708,11 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
         memcpy(&t, body, sizeof t);
         std::vector<uint8_t> &texels = names.textures[t.texture].texels;
         texels.insert(texels.end(), body + sizeof t, body + head.size);
+        HandleSlot &tslot = tex_cache[t.texture & (TEX_CACHE_SIZE - 1)];
+        if (tslot.id == t.texture) {
+            tslot.id = SA_CAP_NONE;
+            tslot.handle = SA_NULL;
+        }
         break;
     }
     case SA_CAP_MATERIAL: {
@@ -617,6 +739,11 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
             if (material != names.materials.end()) {
                 made[i] = material->second;
             }
+        }
+        HandleSlot &mslot = mat_cache[m.materials & (MAT_CACHE_SIZE - 1)];
+        if (mslot.id == m.materials) {
+            mslot.id = SA_CAP_NONE;
+            mslot.handle = SA_NULL;
         }
         most(totals.lists_most, names.material_lists.size());
         break;
@@ -665,7 +792,9 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
     case SA_REC_TASK_CREATE: {
         sa_task_create t;
         memcpy(&t, body, sizeof t);
+#ifndef SA_3DS
         alive.insert(t.task);
+#endif
         newest = std::max(newest, t.task);
         births++;
         break;
@@ -673,7 +802,9 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
     case SA_REC_TASK_DESTROY: {
         sa_task_destroy t;
         memcpy(&t, body, sizeof t);
+#ifndef SA_3DS
         alive.erase(t.task);
+#endif
         deaths++;
         sa_present_ended(engine, t.task);
         break;
@@ -712,7 +843,11 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
         fog.density = picture.fog_density;
         memcpy(fog.table, picture.fog_table, sizeof fog.table);
         counts = Counts{};
-        shades_given.clear();
+        if (!shades_given.empty()) {
+            shades_given.clear();
+        }
+        shade_seen_count = 0;
+        last_shade_id = SA_CAP_NONE;
         sa_result begun = sa_present_begin(engine, &p);
         if (begun != SA_OK) {
             /* the engine refuses a picture where its events fill their
@@ -727,7 +862,11 @@ sa_result Client::record(const uint8_t *body, uint32_t size)
             sa_present_palettes(engine, &names.palettes.record) != SA_OK) {
             failures["a picture whose palettes have no record"]++;
         }
+#ifdef SA_3DS
+        stale.clear();
+#else
         try_stale();
+#endif
         break;
     }
     case SA_CAP_SCENE: {
@@ -880,7 +1019,23 @@ sa_handle Client::packed_texture(int place)
         gpu_bytes[place] < sizeof(sa_gpu_texels)) {
         return SA_NULL;
     }
-    constexpr uint32_t WINDOW = 512U << 10;
+    if (gpu_bytes[place] & 0x80000000u) {
+        auto entry = std::lower_bound(ui_entries.begin(), ui_entries.end(), (uint32_t)place,
+            [](const auto &e, uint32_t key) { return e.place < key; });
+        std::vector<uint8_t> data(entry->bytes);
+        if (!fseek(ui_pack, entry->offset, SEEK_SET) &&
+            fread(data.data(), 1, data.size(), ui_pack) == data.size()) {
+            sa_gpu_texels h;
+            memcpy(&h, data.data(), sizeof h);
+            if (h.width == texels_side(h.width) && h.height == texels_side(h.height) &&
+                h.format >= TEXELS_RGBA5551 && h.format <= TEXELS_RGBA4 &&
+                sizeof h + texels_bytes(h.width, h.height, h.format) == data.size()) {
+                return make(SA_KIND_TEXTURE, SA_FORMAT_GPU, std::move(data));
+            }
+        }
+        gpu_bytes[place] &= 0x7fffffffu;
+    }
+    constexpr uint32_t WINDOW = 128U << 10;
     const uint32_t at = gpu_offsets[place], size = gpu_bytes[place];
 
     sa3ds_texture_step = 1;
@@ -896,6 +1051,7 @@ sa_handle Client::packed_texture(int place)
         gpu_window.resize(got);
         if (got < size) {
             gpu_window.clear();
+            gpu_window.shrink_to_fit();
             failures["can't read a texture from textures.gpu"]++;
             sa3ds_texture_step = 0;
             return SA_NULL;
@@ -903,6 +1059,10 @@ sa_handle Client::packed_texture(int place)
     }
     std::vector<uint8_t> bytes(gpu_window.begin() + (at - gpu_window_at),
                                gpu_window.begin() + (at - gpu_window_at) + size);
+    if (gpu_window.capacity() > WINDOW * 2U) {
+        gpu_window.clear();
+        gpu_window.shrink_to_fit();
+    }
     sa3ds_texture_step = 2;
     sa_handle made = make(SA_KIND_TEXTURE, SA_FORMAT_GPU, std::move(bytes));
 
@@ -911,6 +1071,43 @@ sa_handle Client::packed_texture(int place)
 }
 
 /* the pack's table, where it matches the index's places */
+/* Definitive resolves English text from native_disc_extra. UI art is already
+ * packed on 3DS, so redirect only the matching Japanese texture places.
+ * Keep the base pack's window intact and fall back on any failed read. */
+static void open_english_ui(Client &client)
+{
+    if (!native_text_english || !native_disc_extra || !client.gpu_pack) return;
+    std::string path = std::string(native_disc_extra) + "/UI_EN.BIN";
+    FILE *in = fopen(path.c_str(), "rb");
+    if (!in) return;
+
+    struct Entry { uint32_t file, gbix, offset, bytes; };
+    char magic[4];
+    uint32_t count;
+    if (fread(magic, 1, 4, in) != 4 || memcmp(magic, "SAE1", 4) ||
+        fread(&count, 4, 1, in) != 1 || count == 0 || count > 1024) {
+        fclose(in);
+        return;
+    }
+    std::vector<Entry> table(count);
+    if (fread(table.data(), sizeof(Entry), count, in) != count) {
+        fclose(in);
+        return;
+    }
+    for (const auto &e : table) {
+        if (e.bytes < 8 || e.bytes > 524296 || e.offset > 0x7ff00000) continue;
+        int place = client.pvrs.find(e.gbix, "", e.file);
+        if (place >= 0 && client.pvrs.places()[place].global_index == e.gbix)
+            client.ui_entries.push_back({(uint32_t)place, e.offset, e.bytes});
+    }
+    std::sort(client.ui_entries.begin(), client.ui_entries.end(),
+              [](const auto &a, const auto &b) { return a.place < b.place; });
+    for (const auto &e : client.ui_entries) client.gpu_bytes[e.place] |= 0x80000000u;
+    client.ui_pack = in;
+    fprintf(stderr, "sa3ds: %u English UI textures mapped of %u\n",
+            (unsigned)client.ui_entries.size(), (unsigned)count);
+}
+
 static void open_gpu_pack(Client &client)
 {
     FILE *in = fopen("romfs:/textures.gpu", "rb");
@@ -992,6 +1189,7 @@ sa_pc_client *sa_pc_client_create(sa_engine *engine, const char *const *roots)
     fprintf(stderr, "sa3ds: the texture index took %ld bytes of heap for %u places\n",
             (long)(mallinfo().uordblks - before_index.uordblks), made->pvrs.count());
     open_gpu_pack(*made);
+    open_english_ui(*made);
 #else
     made->pvrs.index(made->disc, "SONICADV");
 #endif
@@ -1020,7 +1218,15 @@ const uint8_t *sa_pc_client_mesh_bytes(sa_pc_client *client, uint32_t mesh,
     if (client == nullptr) {
         return nullptr;
     }
-    const auto &meshes = reinterpret_cast<pc::Client *>(client)->names.meshes;
+    auto *c = reinterpret_cast<pc::Client *>(client);
+    const pc::Client::MeshSlot &slot =
+        c->mesh_cache[mesh & (pc::Client::MESH_CACHE_SIZE - 1)];
+
+    if (slot.id == mesh && slot.mesh != nullptr && !slot.mesh->bytes.empty()) {
+        *bytes = static_cast<uint32_t>(slot.mesh->bytes.size());
+        return slot.mesh->bytes.data();
+    }
+    const auto &meshes = c->names.meshes;
     auto found = meshes.find(mesh);
 
     if (found == meshes.end() || found->second.bytes.empty()) {
@@ -1056,6 +1262,10 @@ sa_result sa_pc_client_destroy(sa_pc_client *client)
         result = SA_ERR_INVALID;
     }
     if (result == SA_OK) {
+#ifdef SA_3DS
+        if (c->ui_pack) fclose(c->ui_pack);
+        if (c->gpu_pack) fclose(c->gpu_pack);
+#endif
         delete c;
     }
     return result;

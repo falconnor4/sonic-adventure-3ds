@@ -25,6 +25,9 @@
 #include "sa_pc.h"
 #include "sa_3ds.h"
 #include "route.h"
+#include "garden_view.h"
+
+void sa3ds_garden_publish(const struct sa1_garden_view *view);
 
 void native_log(const char *format, ...);
 void syBtExit(void) __attribute__((noreturn));
@@ -187,6 +190,14 @@ static void drawing_main(void *unused)
  * that has drawn the last picture */
 static void give_picture(const uint8_t *records, size_t bytes)
 {
+    /* the garden's Chao, as the game's thread holds them now, for the bottom
+     * screen's menu (backend.cpp) */
+    {
+        static struct sa1_garden_view view;
+
+        sa1_garden_snapshot(&view);
+        sa3ds_garden_publish(&view);
+    }
     if (!drawing) {
         draw_picture(records, bytes);
     } else {
@@ -502,4 +513,14 @@ void native_play_open(const char *disc, int recorded)
         native_pad_read = read_pad;
     }
     native_rumble = rumble;
+    /* the first pad's VMU, drawn on the bottom screen while the HUD stays
+     * on the top one (backend.cpp) */
+    {
+        extern int sa3ds_hud_bottom;
+        extern void sa3ds_vmu_show(const uint8_t *bitmap);
+
+        if (!sa3ds_hud_bottom) {
+            native_vmu_show = sa3ds_vmu_show;
+        }
+    }
 }

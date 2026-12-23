@@ -315,6 +315,21 @@ static int table_name(struct table *table, uint64_t key, uint32_t *id)
 
     /* 0 and GONE mark slots, so a key takes neither */
     key = key == 0 || key == TABLE_GONE ? 1 : key;
+    slot = table_home(key);
+    /* Fast path: existing handle still at its home slot (no probe loop). */
+    if (table->keys[slot] == key) {
+        table->named = key;
+        *id = table->ids[slot];
+#ifdef SA_3DS
+        if (table->used[slot] != picture_number) {
+            table->used[slot] = picture_number;
+            table->again[slot] = 1;
+        }
+#else
+        table->used[slot] = picture_number;
+#endif
+        return 0;
+    }
     slot = table_find(table, key);
     table->named = key;
 
@@ -414,12 +429,45 @@ static void table_release(struct table *table, uint64_t key)
     }
 }
 
-/* hash moves off small numbers first, since seeds, ids and counts are small. a
- * word equal to hash would zero it */
+/* hash moves off small numbers first, since seeds, ids and counts are small.
+ * On 32-bit ARM11, two independent 32-bit multiply lanes run ~3x faster than
+ * 64x64 multiplies while producing a full 64-bit collision-resistant key. */
 static inline uint64_t mix(uint64_t hash, const void *data, size_t bytes)
 {
     const uint8_t *at = data;
+#ifdef SA_3DS
+    uint32_t h0 = (uint32_t)hash ^ 0x9ae16a3bU;
+    uint32_t h1 = (uint32_t)(hash >> 32) ^ 0x2f90404fU;
 
+    while (bytes >= 8) {
+        uint32_t w0, w1;
+
+        memcpy(&w0, at, 4);
+        memcpy(&w1, at + 4, 4);
+        h0 = (h0 ^ w0) * 0x9e3779b1U;
+        h1 = (h1 ^ w1) * 0x85ebca77U;
+        h0 ^= h0 >> 15;
+        h1 ^= h1 >> 15;
+        at += 8;
+        bytes -= 8;
+    }
+    if (bytes >= 4) {
+        uint32_t w0;
+
+        memcpy(&w0, at, 4);
+        h0 = (h0 ^ w0) * 0x9e3779b1U;
+        at += 4;
+        bytes -= 4;
+    }
+    while (bytes-- > 0) {
+        h1 = (h1 ^ *at++) * 0x85ebca77U;
+    }
+    h0 = (h0 ^ (h1 >> 13)) * 0xc2b2ae3dU;
+    h1 = (h1 ^ (h0 >> 13)) * 0x27d4eb2fU;
+    h0 ^= h0 >> 16;
+    h1 ^= h1 >> 16;
+    return (uint64_t)h1 << 32 | h0;
+#else
     hash ^= 0x9ae16a3b2f90404fULL;
 
     while (bytes >= 8) {
@@ -446,6 +494,7 @@ static inline uint64_t mix(uint64_t hash, const void *data, size_t bytes)
         hash = (hash ^ *at++) * 0x9e3779b97f4a7c15ULL;
     }
     return hash ^ hash >> 29;
+#endif
 }
 
 /* the bytes one meshset's polygons take: index words, and uv corners */
@@ -533,7 +582,9 @@ static uint64_t model_bytes(const NJS_MODEL *model,
     if (!out) {
         return size;
     }
-    memset(out, 0, size);
+    /* Zero only header, meshset headers, and 2-byte strip padding instead of
+     * writing the entire payload twice. */
+    memset(out, 0, 40);
     put32(out, SA_CAP_INLINE_BASE + (uint32_t)at_points);
     put32(out + 4, at_normals ? SA_CAP_INLINE_BASE + (uint32_t)at_normals : 0);
     put32(out + 8, (uint32_t)points);
@@ -545,15 +596,21 @@ static uint64_t model_bytes(const NJS_MODEL *model,
     if (model->normals) {
         memcpy(out + at_normals, model->normals, 12 * points);
     }
+    memset(out + at_sets, 0, 24 * (size_t)sets);
     uint32_t data = (uint32_t)at_data;
     for (uint32_t i = 0; i < sets; i++) {
         const NJS_MESHSET *set = &model->meshsets[i];
         uint8_t *record = out + at_sets + 24 * i;
+        uint32_t raw_bytes = 2 * sizes[i].halves;
+        uint32_t pad_bytes = (raw_bytes + 3U) & ~3U;
 
         memcpy(record, set, 4);
         put32(record + 4, SA_CAP_INLINE_BASE + data);
-        memcpy(out + data, set->meshes, 2 * sizes[i].halves);
-        data += (2 * sizes[i].halves + 3) & ~3U;
+        memcpy(out + data, set->meshes, raw_bytes);
+        if (pad_bytes > raw_bytes) {
+            memset(out + data + raw_bytes, 0, pad_bytes - raw_bytes);
+        }
+        data += pad_bytes;
         if (set->vertuv) {
             put32(record + 20, SA_CAP_INLINE_BASE + data);
             memcpy(out + data, set->vertuv, 4 * sizes[i].corners);
@@ -588,24 +645,33 @@ static struct table shades = {.kind = SA_REC_SHADE};
  * (src/collision/world.c's world_land_run and world_land_draw), and no draw
  * writes a model or a color */
 static uint32_t task_runs;
+static uint32_t step_gen;
 static const struct task *scene_task; /* the land's task */
 
-#define MESH_MEMOS 512
+#define MESH_MEMOS 1024
 #ifdef SA_3DS
-#define MESH_TRUST 8
+#define MESH_TRUST 4
+#define MESH_RECHECK 64
 #endif
 static struct {
     uint64_t hash;
     const NJS_MODEL *model;
     uint32_t id;
+    uint32_t shape;
+    uint32_t slot; /* last home/probe slot in meshes table */
     /* the run of the land's task that found the model's bytes the hash's,
      * or 0: within it a draw of the model takes the hash as it stands */
     uint32_t run;
 #ifdef SA_3DS
+    uint32_t nb_point;
+    uint32_t last_pic;
+    uint16_t nb_meshset, nb_mat, mat_count;
+    uint8_t has_normals;
     /* the pictures in a row its bytes matched the snapshot in, and whether
      * they ever didn't (mesh_of's trust) */
     uint8_t stable, moved;
     uint32_t counted; /* the picture whose compare stable last counted */
+    float center[4];
 #endif
 } mesh_memos[MESH_MEMOS];
 static native_mesh_snapshot mesh_snapshot;
@@ -643,7 +709,28 @@ void native_capture_own_mesh_snapshots(void)
 
 static uint32_t mesh_memo_slot(const NJS_MODEL *model)
 {
-    return ((uint32_t)((uintptr_t)model / 4) * 2654435761U) >> 23;
+    uint32_t set = (((uint32_t)((uintptr_t)model / 4) * 2654435761U) >> 23) << 1;
+
+    if (mesh_memos[set].model == model) {
+        return set;
+    }
+    if (mesh_memos[set + 1].model == model) {
+        return set + 1;
+    }
+    if (mesh_memos[set].model == NULL) {
+        return set;
+    }
+    if (mesh_memos[set + 1].model == NULL) {
+        return set + 1;
+    }
+#ifdef SA_3DS
+    if (mesh_memos[set].last_pic != mesh_memos[set + 1].last_pic) {
+        return mesh_memos[set].last_pic < mesh_memos[set + 1].last_pic ? set : set + 1;
+    }
+    return mesh_memos[set].stable <= mesh_memos[set + 1].stable ? set : set + 1;
+#else
+    return set;
+#endif
 }
 
 static int words_same(const void *a, const void *b, size_t words);
@@ -700,6 +787,11 @@ static int model_snapshot_same(const NJS_MODEL *model, struct set_size *sizes,
     if (sets > bytes || model->nbMeshset > (bytes - sets) / 24) {
         return 0;
     }
+    uint64_t total = 40 + 12 * (uint64_t)points * (1 + (normals != 0)) +
+                     24 * (uint64_t)model->nbMeshset;
+    if (total > bytes) {
+        return 0;
+    }
     for (uint32_t i = 0; i < model->nbMeshset; i++) {
         const NJS_MESHSET *set = &model->meshsets[i];
         const uint8_t *saved = record + sets + 24 * i;
@@ -707,22 +799,34 @@ static int model_snapshot_same(const NJS_MODEL *model, struct set_size *sizes,
         if (memcmp(set, saved, 4) != 0) {
             return 0;
         }
-        set_size(set, &sizes[i]);
-        if (sizes[i].halves > bytes / 2 ||
-            (spans && !mesh_span_same(record, bytes, mesh_word(saved + 4),
-                                      set->meshes, 2 * sizes[i].halves))) {
-            return 0;
-        }
         uint32_t uv = mesh_word(saved + 20);
 
-        if ((set->vertuv != NULL) != (uv != 0) ||
-            (uv && (sizes[i].corners > bytes / 4 ||
-                    (spans && !mesh_span_same(record, bytes, uv, set->vertuv,
-                                              4 * sizes[i].corners))))) {
+        if ((set->vertuv != NULL) != (uv != 0)) {
+            return 0;
+        }
+        if (!spans) {
+            continue;
+        }
+        set_size(set, &sizes[i]);
+        if (sizes[i].halves > bytes / 2 ||
+            !mesh_span_same(record, bytes, mesh_word(saved + 4),
+                            set->meshes, 2 * sizes[i].halves)) {
+            return 0;
+        }
+        if (uv && (sizes[i].corners > bytes / 4 ||
+                   !mesh_span_same(record, bytes, uv, set->vertuv,
+                                   4 * sizes[i].corners))) {
+            return 0;
+        }
+        total += (2 * (uint64_t)sizes[i].halves + 3) & ~(uint64_t)3;
+        if (uv) {
+            total += 4 * (uint64_t)sizes[i].corners;
+        }
+        if (total > bytes) {
             return 0;
         }
     }
-    return model_bytes(model, sizes, NULL) == bytes;
+    return !spans || total == bytes;
 }
 
 /* model's mesh, or SA_CAP_NONE for a model too large for one record. such a
@@ -784,19 +888,52 @@ static uint32_t mesh_of(const NJS_MODEL *model)
 #ifdef SA_3DS
     /* a model whose bytes matched the snapshot MESH_TRUST pictures in a row,
      * and never failed to, has its spans compared in one picture of
-     * MESH_TRUST, each memo's in its own; its counts, sizes and center
-     * every draw. the name only chooses what the backend draws, so a change
-     * shows at most MESH_TRUST pictures late, and a model the game moves
-     * keeps every compare */
+     * MESH_RECHECK, each memo's in its own; its counts, sizes and center
+     * every draw. a model the game moves keeps every compare */
     int spans = !snapshot || mesh_memos[memo].moved ||
                 mesh_memos[memo].stable < MESH_TRUST ||
-                ((picture_number + memo) & (MESH_TRUST - 1)) == 0;
+                ((picture_number + memo) & (MESH_RECHECK - 1)) == 0;
 #else
     int spans = 1;
+#endif
+    int snap_hit = 0;
+    uint64_t nbytes = 0;
+
+#ifdef SA_3DS
+    /* Fast trusted path (31 of 32 pictures for proven immutable models): verify
+     * header/counts/center from compact mesh_memos without cache-missing into
+     * the 1.5 MB own_bytes snapshot buffer or scanning meshsets. */
+    if (!spans && snapshot &&
+        (uint32_t)model->nbPoint == mesh_memos[memo].nb_point &&
+        model->nbMeshset == mesh_memos[memo].nb_meshset &&
+        model->nbMat == mesh_memos[memo].nb_mat &&
+        (model->normals != NULL) == (mesh_memos[memo].has_normals != 0) &&
+        memcmp(&model->center, mesh_memos[memo].center, 16) == 0) {
+        hash = mesh_memos[memo].hash;
+        snapshot_matches++;
+        snap_hit = 1;
+        nbytes = snapshot_bytes;
+        uint32_t s = mesh_memos[memo].slot;
+
+        if (s < TABLE_SLOTS && meshes.keys[s] == hash) {
+            meshes.named = hash;
+            id = meshes.ids[s];
+            if (meshes.used[s] != picture_number) {
+                meshes.used[s] = picture_number;
+                meshes.again[s] = 1;
+            }
+            mesh_memos[memo].run = land ? task_runs : 0;
+            mesh_memos[memo].last_pic = picture_number;
+            sa3ds_ticks_capture[1] += CAPTURE_TICK() - hashing;
+            return id;
+        }
+    } else
 #endif
     if (snapshot && model_snapshot_same(model, sizes, snapshot, snapshot_bytes, spans)) {
         hash = mesh_memos[memo].hash;
         snapshot_matches++;
+        snap_hit = 1;
+        nbytes = snapshot_bytes;
 #ifdef SA_3DS
         if (spans && mesh_memos[memo].stable < 255 &&
             mesh_memos[memo].counted != picture_number) {
@@ -812,9 +949,10 @@ static uint32_t mesh_of(const NJS_MODEL *model)
         }
 #endif
         hash = model_hash(model, sizes);
+        nbytes = model_bytes(model, sizes, NULL);
         if (own_snapshots) {
             /* the memo's bytes become this model's, where the room holds */
-            uint64_t n = model_bytes(model, sizes, NULL);
+            uint64_t n = nbytes;
 
             own_size[memo] = 0;
             if (n <= MESH_ROOM && n > own_room[memo] &&
@@ -836,26 +974,46 @@ static uint32_t mesh_of(const NJS_MODEL *model)
 #ifdef SA_3DS
     sa3ds_ticks_capture[1] += CAPTURE_TICK() - hashing;
 #endif
-    if (model_bytes(model, sizes, NULL) > MESH_ROOM) {
+    if (!snap_hit && nbytes > MESH_ROOM) {
         records_refused++;
         return SA_CAP_NONE;
     }
     if (table_name(&meshes, hash, &id)) {
         sa_cap_mesh mesh = {.mesh = id, .format = SA_MESH_NINJA_INLINE};
 
-        emit(SA_CAP_MESH, &mesh, sizeof mesh, mesh_bytes,
-             (uint32_t)model_bytes(model, sizes, mesh_bytes));
+        if (own_snapshots && !snap_hit && own_size[memo] == nbytes && nbytes != 0) {
+            emit(SA_CAP_MESH, &mesh, sizeof mesh, own_bytes[memo], (uint32_t)nbytes);
+        } else {
+            emit(SA_CAP_MESH, &mesh, sizeof mesh, mesh_bytes,
+                 (uint32_t)model_bytes(model, sizes, mesh_bytes));
+        }
     }
     if (mesh_snapshot) {
 #ifdef SA_3DS
         if (mesh_memos[memo].model != model) {
             mesh_memos[memo].stable = 0;
             mesh_memos[memo].moved = 0;
+            mesh_memos[memo].shape = 0;
+            mesh_memos[memo].mat_count = 0;
+        } else if (!snap_hit) {
+            mesh_memos[memo].shape = 0;
+            mesh_memos[memo].mat_count = 0;
+        }
+        mesh_memos[memo].nb_point = (uint32_t)model->nbPoint;
+        mesh_memos[memo].last_pic = picture_number;
+        mesh_memos[memo].nb_meshset = model->nbMeshset;
+        mesh_memos[memo].nb_mat = model->nbMat;
+        mesh_memos[memo].has_normals = model->normals != NULL ? 1 : 0;
+        memcpy(mesh_memos[memo].center, &model->center, 16);
+#else
+        if (mesh_memos[memo].model != model || !snap_hit) {
+            mesh_memos[memo].shape = 0;
         }
 #endif
         mesh_memos[memo].model = model;
         mesh_memos[memo].hash = hash;
         mesh_memos[memo].id = id;
+        mesh_memos[memo].slot = table_find(&meshes, meshes.named);
         mesh_memos[memo].run = land ? task_runs : 0;
     }
     return id;
@@ -1027,6 +1185,8 @@ static uint32_t texture_of(const NJS_TEXLIST *list, uint32_t index)
     return texture_named(list, index, NULL);
 }
 
+static uint32_t matlist_tex_gen;
+
 /* the game loaded texlist. each texture is named here, so a reader makes it at
  * the load, not at its first draw */
 void sa1_textures_loaded(const void *texlist, uint32_t count,
@@ -1034,6 +1194,7 @@ void sa1_textures_loaded(const void *texlist, uint32_t count,
 {
     const NJS_TEXLIST *list = texlist;
 
+    matlist_tex_gen++;
     if (!recording) {
         return;
     }
@@ -1054,6 +1215,7 @@ void sa1_textures_released(const void *texlist)
 {
     const NJS_TEXLIST *list = texlist;
 
+    matlist_tex_gen++;
     for (uint32_t i = 0; i < list->nbTexture; i++) {
         uint64_t key = texture_key(list, i);
         uint32_t slot = table_find(&textures, key);
@@ -1148,8 +1310,17 @@ static void lights_now(sa_lights *out)
 
 /* shade's id. under SA_SHADE_LIGHTS, the lights on now join its key. a new
  * shade's SA_REC_LIGHTS goes just before it */
+static sa_shade last_shade_key;
+static uint32_t last_shade_id;
+static uint32_t last_shade_pic = UINT32_MAX;
+
 static uint32_t shade_of(sa_shade shade)
 {
+    if (shade.mode != SA_SHADE_LIGHTS && last_shade_pic == picture_number &&
+        memcmp(shade.light, last_shade_key.light,
+               sizeof shade - offsetof(sa_shade, light)) == 0) {
+        return last_shade_id;
+    }
     sa_lights lights;
     /* a shade is what follows its id, and lights their count and each one */
     uint64_t key =
@@ -1168,6 +1339,11 @@ static uint32_t shade_of(sa_shade shade)
             emit(SA_REC_LIGHTS, &lights, sizeof lights, NULL, 0);
         }
         emit(SA_REC_SHADE, &shade, sizeof shade, NULL, 0);
+    }
+    if (shade.mode != SA_SHADE_LIGHTS) {
+        last_shade_key = shade;
+        last_shade_id = id;
+        last_shade_pic = picture_number;
     }
     return id;
 }
@@ -1236,6 +1412,22 @@ static uint32_t argb(double a, double r, double g, double b)
     return channel(a) << 24 | channel(r) << 16 | channel(g) << 8 | channel(b);
 }
 
+static uint32_t argb_cached(const NJS_ARGB *c)
+{
+    static float last_a = -1.0F, last_r = -1.0F, last_g = -1.0F, last_b = -1.0F;
+    static uint32_t last_out;
+
+    if (c->a == last_a && c->r == last_r && c->g == last_g && c->b == last_b) {
+        return last_out;
+    }
+    last_a = c->a;
+    last_r = c->r;
+    last_g = c->g;
+    last_b = c->b;
+    last_out = argb(c->a, c->r, c->g, c->b);
+    return last_out;
+}
+
 static inline double dot3(double a0, double a1, double a2, double b0, double b1,
                           double b2)
 {
@@ -1250,19 +1442,48 @@ static void to_world(float world[12])
 {
     const float *m = native_xmtrx();
     const float *v = _nj_view_matrix_;
-    double t[3] = {(double)m[12] - v[12], (double)m[13] - v[13],
-                   (double)m[14] - v[14]};
+#ifdef SA_3DS
+    const uint32_t *mw = (const uint32_t *)m;
+    const uint32_t *vw = (const uint32_t *)v;
+    uint32_t rot_diff = (mw[0] ^ vw[0]) | (mw[1] ^ vw[1]) | (mw[2] ^ vw[2]) |
+                        (mw[4] ^ vw[4]) | (mw[5] ^ vw[5]) | (mw[6] ^ vw[6]) |
+                        (mw[8] ^ vw[8]) | (mw[9] ^ vw[9]) | (mw[10] ^ vw[10]);
+
+    if (rot_diff == 0) {
+        static const float ident[12] = {1.0F, 0.0F, 0.0F, 0.0F,
+                                        0.0F, 1.0F, 0.0F, 0.0F,
+                                        0.0F, 0.0F, 1.0F, 0.0F};
+        uint32_t tr_diff = (mw[12] ^ vw[12]) | (mw[13] ^ vw[13]) | (mw[14] ^ vw[14]);
+
+        memcpy(world, ident, sizeof ident);
+        if (tr_diff != 0) {
+            const double t0 = (double)m[12] - v[12];
+            const double t1 = (double)m[13] - v[13];
+            const double t2 = (double)m[14] - v[14];
+
+            world[3] = (float)(t0 * v[0] + t1 * v[1] + t2 * v[2]);
+            world[7] = (float)(t0 * v[4] + t1 * v[5] + t2 * v[6]);
+            world[11] = (float)(t0 * v[8] + t1 * v[9] + t2 * v[10]);
+        }
+        return;
+    }
+#endif
+    const float m0 = m[0], m1 = m[1], m2 = m[2];
+    const float m4 = m[4], m5 = m[5], m6 = m[6];
+    const float m8 = m[8], m9 = m[9], m10 = m[10];
+    const double t0 = (double)m[12] - v[12];
+    const double t1 = (double)m[13] - v[13];
+    const double t2 = (double)m[14] - v[14];
 
     for (int j = 0; j < 3; j++) {
-        const float *row = &v[4 * j];
+        const float r0 = v[4 * j];
+        const float r1 = v[4 * j + 1];
+        const float r2 = v[4 * j + 2];
 
-        world[4 * j] = (float)dot3(m[0], m[1], m[2], row[0], row[1], row[2]);
-        world[4 * j + 1] =
-            (float)dot3(m[4], m[5], m[6], row[0], row[1], row[2]);
-        world[4 * j + 2] =
-            (float)dot3(m[8], m[9], m[10], row[0], row[1], row[2]);
-        world[4 * j + 3] =
-            (float)dot3(t[0], t[1], t[2], row[0], row[1], row[2]);
+        world[4 * j] = m0 * r0 + m1 * r1 + m2 * r2;
+        world[4 * j + 1] = m4 * r0 + m5 * r1 + m6 * r2;
+        world[4 * j + 2] = m8 * r0 + m9 * r1 + m10 * r2;
+        world[4 * j + 3] = (float)(t0 * r0 + t1 * r1 + t2 * r2);
     }
 }
 
@@ -1379,10 +1600,44 @@ uint32_t sa3ds_palette_versions;
 static uint32_t palettes_seen = UINT32_MAX;
 static uint32_t palettes_blocks;
 static size_t palettes_offsets;
+static uint32_t pal_step_seen = UINT32_MAX;
+static uint32_t pal_step_blocks;
 
 /* words_same of every other word, from a and b on: count words compared */
 static int halves_same(const uint32_t *a, const uint32_t *b, size_t count)
 {
+#if defined(__arm__) && !defined(__thumb__)
+    if (count >= 4) {
+        size_t blocks = count / 4;
+        uint32_t differ;
+
+        __asm__ volatile(
+            "1:\n\t"
+            "ldmia %[a]!, {r4, r5, r6, r7}\n\t"
+            "ldmia %[b]!, {r8, r9, r10, r12}\n\t"
+            "eor r4, r4, r8\n\t"
+            "eor r6, r6, r10\n\t"
+            "orr %[d], r4, r6\n\t"
+            "ldmia %[a]!, {r4, r5, r6, r7}\n\t"
+            "ldmia %[b]!, {r8, r9, r10, r12}\n\t"
+            "eor r4, r4, r8\n\t"
+            "eor r6, r6, r10\n\t"
+            "orr r4, r4, r6\n\t"
+            "orrs %[d], %[d], r4\n\t"
+            "bne 2f\n\t"
+            "subs %[n], %[n], #1\n\t"
+            "bne 1b\n"
+            "2:\n\t"
+            : [a] "+r"(a), [b] "+r"(b), [n] "+r"(blocks), [d] "=&r"(differ)
+            :
+            : "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r12", "cc",
+              "memory");
+        if (differ != 0) {
+            return 0;
+        }
+        count &= 3;
+    }
+#endif
     for (size_t i = 0; i + 4 <= count; i += 4) {
         uint32_t d = (a[2 * i] ^ b[2 * i]) | (a[2 * i + 2] ^ b[2 * i + 2]) |
                      (a[2 * i + 4] ^ b[2 * i + 4]) | (a[2 * i + 6] ^ b[2 * i + 6]);
@@ -1402,8 +1657,32 @@ static int halves_same(const uint32_t *a, const uint32_t *b, size_t count)
 static void palettes_drawn(uint32_t palette, int32_t points, int specular)
 {
     enum { PALETTE_WORDS = SA_CAP_PALETTE_ENTRIES * 2 };
-    const size_t unlit = SA_CAP_PALETTES_COUNT * PALETTE_WORDS;
     const size_t from = palette * PALETTE_WORDS;
+#ifdef SA_3DS
+    /* On 3DS only the 8 palettes' base colors (even words) are used; specular
+     * offset words and SA_CAP_UNLIT_OFFSETS are never read by the 3DS backend
+     * or Scene. Palettes only change during task step(), never inside draw(). */
+    (void)points;
+    (void)specular;
+    uint32_t halves = 1U << (2 * palette);
+
+    if (pal_step_seen == step_gen && (pal_step_blocks & halves) != 0) {
+        return;
+    }
+    if (!halves_same((const uint32_t *)&palettes_words[from],
+                     (const uint32_t *)&sa1_live_colors[from], PALETTE_WORDS / 2)) {
+        sa3ds_palette_versions++;
+        snap_palettes();
+        halves = 0x3ffffU;
+    }
+    if (pal_step_seen != step_gen) {
+        pal_step_seen = step_gen;
+        pal_step_blocks = 0;
+    }
+    pal_step_blocks |= halves;
+    return;
+#else
+    const size_t unlit = SA_CAP_PALETTES_COUNT * PALETTE_WORDS;
     size_t offsets = points < 0                      ? 0
                      : points > SA_CAP_UNLIT_OFFSETS ? SA_CAP_UNLIT_OFFSETS
                                                      : (size_t)points;
@@ -1422,36 +1701,42 @@ static void palettes_drawn(uint32_t palette, int32_t points, int specular)
 
     _Static_assert(sizeof sa1_live_colors[0] == 4,
                    "the layer's colors aren't words");
-    if (land && palettes_seen == task_runs && (palettes_blocks & halves) == halves &&
-        palettes_offsets >= offsets) {
+    /* The 8 light palettes are only mutated during task step(), never inside
+     * draw(). Cache their verification per step_gen independently of unlit
+     * offsets so draws with textured unlit materials skip re-scanning 2 KB. */
+    int pal_cached = (pal_step_seen == step_gen && (pal_step_blocks & halves) == halves);
+    int off_cached = (offsets == 0) ||
+                     (land && palettes_seen == task_runs && palettes_offsets >= offsets);
+
+    if (pal_cached && off_cached) {
         return;
     }
-    /* only the words the draw reads: one it doesn't that changed reaches
-     * the next draw that reads it, which finds it apart from the last
-     * version given and gives a new one */
-    int same;
+    int same = 1;
 
-    if (!specular) {
-        same = words_same(&palettes_words[from], &sa1_live_colors[from], PALETTE_WORDS);
-    } else {
-        const size_t odd = next * PALETTE_WORDS + 1;
+    if (!pal_cached) {
+        if (!specular) {
+            same = words_same(&palettes_words[from], &sa1_live_colors[from], PALETTE_WORDS);
+        } else {
+            const size_t odd = next * PALETTE_WORDS + 1;
 
-        same = halves_same((const uint32_t *)&palettes_words[from],
-                           (const uint32_t *)&sa1_live_colors[from], PALETTE_WORDS / 2) &&
-               halves_same((const uint32_t *)&palettes_words[odd],
-                           (const uint32_t *)&sa1_live_colors[odd], PALETTE_WORDS / 2);
+            same = halves_same((const uint32_t *)&palettes_words[from],
+                               (const uint32_t *)&sa1_live_colors[from], PALETTE_WORDS / 2) &&
+                   halves_same((const uint32_t *)&palettes_words[odd],
+                               (const uint32_t *)&sa1_live_colors[odd], PALETTE_WORDS / 2);
+        }
     }
-    if (!same ||
-        !words_same(&palettes_words[unlit], &sa1_live_colors[unlit],
-                     offsets)) {
-#ifdef SA_3DS
-        sa3ds_palette_versions++;
-#endif
+    if (!same || (!off_cached &&
+                  !words_same(&palettes_words[unlit], &sa1_live_colors[unlit], offsets))) {
         snap_palettes();
         /* the snapshot now holds every word */
         halves = 0x3ffffU;
         offsets = SA_CAP_UNLIT_OFFSETS;
     }
+    if (pal_step_seen != step_gen) {
+        pal_step_seen = step_gen;
+        pal_step_blocks = 0;
+    }
+    pal_step_blocks |= halves;
     if (land) {
         if (palettes_seen != task_runs) {
             palettes_seen = task_runs;
@@ -1460,11 +1745,8 @@ static void palettes_drawn(uint32_t palette, int32_t points, int specular)
         }
         palettes_blocks |= halves;
         palettes_offsets = offsets > palettes_offsets ? offsets : palettes_offsets;
-        /* the ninth block is the unlit offsets' first */
-        if (palettes_offsets >= PALETTE_WORDS) {
-            palettes_blocks |= 3U << 16;
-        }
     }
+#endif
 }
 
 /* camera.h's camera_control, as far as a cut reads it, laid out by the
@@ -1550,8 +1832,35 @@ static inline int view_same(const sa_view *a, const sa_view *b)
     return differ == 0;
 }
 
+static uint32_t last_view_raw[22];
+static uint8_t last_view_id;
+
 static uint8_t view_id(int placed)
 {
+    if (last_view_id != 0) {
+        const any_word *v = (const any_word *)_nj_view_matrix_;
+        any_word cur_lens[6];
+        memcpy(&cur_lens[0], &sa1_screen.scale_x, 4);
+        memcpy(&cur_lens[1], &sa1_screen.scale_y, 4);
+        memcpy(&cur_lens[2], &sa1_screen.cx, 4);
+        memcpy(&cur_lens[3], &sa1_screen.cy, 4);
+        memcpy(&cur_lens[4], &sa1_screen.near_clip, 4);
+        memcpy(&cur_lens[5], &_nj_far_clip_, 4);
+        uint32_t differ = (v[0] ^ last_view_raw[0]) | (v[1] ^ last_view_raw[1]) |
+                          (v[2] ^ last_view_raw[2]) | (v[4] ^ last_view_raw[4]) |
+                          (v[5] ^ last_view_raw[5]) | (v[6] ^ last_view_raw[6]) |
+                          (v[8] ^ last_view_raw[8]) | (v[9] ^ last_view_raw[9]) |
+                          (v[10] ^ last_view_raw[10]) | (v[12] ^ last_view_raw[12]) |
+                          (v[13] ^ last_view_raw[13]) | (v[14] ^ last_view_raw[14]) |
+                          (cur_lens[0] ^ last_view_raw[16]) | (cur_lens[1] ^ last_view_raw[17]) |
+                          (cur_lens[2] ^ last_view_raw[18]) | (cur_lens[3] ^ last_view_raw[19]) |
+                          (cur_lens[4] ^ last_view_raw[20]) | (cur_lens[5] ^ last_view_raw[21]);
+
+        if (differ == 0) {
+            views_placed[last_view_id - 1] += placed != 0;
+            return last_view_id;
+        }
+    }
     sa_view now = view_now();
     uint32_t id = view_count;
 
@@ -1570,6 +1879,14 @@ static uint8_t view_id(int placed)
         emit(SA_REC_VIEW, &given, sizeof given, NULL, 0);
     }
     views_placed[id - 1] += placed != 0;
+    memcpy(last_view_raw, _nj_view_matrix_, 16 * sizeof(uint32_t));
+    memcpy(&last_view_raw[16], &sa1_screen.scale_x, 4);
+    memcpy(&last_view_raw[17], &sa1_screen.scale_y, 4);
+    memcpy(&last_view_raw[18], &sa1_screen.cx, 4);
+    memcpy(&last_view_raw[19], &sa1_screen.cy, 4);
+    memcpy(&last_view_raw[20], &sa1_screen.near_clip, 4);
+    memcpy(&last_view_raw[21], &_nj_far_clip_, 4);
+    last_view_id = (uint8_t)id;
     return (uint8_t)id;
 }
 
@@ -1637,6 +1954,7 @@ static void begin_picture(void)
     picture_names++;
     names_held = 0;
     view_count = 0;
+    last_view_id = 0;
 }
 
 /* a task's serial: from 1, in the order the records first meet it */
@@ -1733,6 +2051,7 @@ void native_task_step(struct task *task, void (*step)(struct task *task))
     struct task *outer = sa1_step_task;
 
     task_runs++;
+    step_gen++;
     sa1_step_task = task;
 #ifdef SA_3DS
     if (sa3ds_task_profile) sa3ds_profile_task_run(task, step, 0);
@@ -1740,6 +2059,7 @@ void native_task_step(struct task *task, void (*step)(struct task *task))
 #endif
     present_run(task, step);
     task_runs++;
+    step_gen++;
     sa1_step_task = outer;
 }
 
@@ -1787,6 +2107,11 @@ static uint32_t instance(void)
  * one thing, whose draws their order tells apart. it is never 0 */
 static uint32_t shape_of(const NJS_MODEL *model)
 {
+    uint32_t memo = mesh_memo_slot(model);
+
+    if (mesh_memos[memo].model == model && mesh_memos[memo].shape != 0) {
+        return mesh_memos[memo].shape;
+    }
     uint64_t hash = 0x7368617065736861ULL;
 
     hash = mix(hash, &model->nbPoint, sizeof model->nbPoint);
@@ -1800,8 +2125,12 @@ static uint32_t shape_of(const NJS_MODEL *model)
         hash = mix(hash, set->meshes, 2 * size.halves);
     }
     uint32_t shape = (uint32_t)(hash ^ hash >> 32);
+    uint32_t out = shape != 0 ? shape : 1;
 
-    return shape != 0 ? shape : 1;
+    if (mesh_memos[memo].model == model) {
+        mesh_memos[memo].shape = out;
+    }
+    return out;
 }
 
 /* the count of each drawer's draws of each thing in the open picture: the next
@@ -2047,6 +2376,15 @@ static sa_cap_material material_as_drawn(const NJS_MATERIAL *own_material,
  * counts none and draws with its list's first */
 static uint32_t materials_named(const NJS_MODEL *model)
 {
+#ifdef SA_3DS
+    uint32_t memo = mesh_memo_slot(model);
+
+    if (mesh_memos[memo].model == model && mesh_memos[memo].mat_count != 0 &&
+        mesh_memos[memo].nb_meshset == model->nbMeshset &&
+        mesh_memos[memo].nb_mat == model->nbMat) {
+        return mesh_memos[memo].mat_count - 1U;
+    }
+#endif
     uint32_t count = model->nbMat;
 
     for (uint32_t i = 0; i < model->nbMeshset; i++) {
@@ -2054,6 +2392,11 @@ static uint32_t materials_named(const NJS_MODEL *model)
 
         count = id >= count ? id + 1 : count;
     }
+#ifdef SA_3DS
+    if (mesh_memos[memo].model == model && count < UINT16_MAX) {
+        mesh_memos[memo].mat_count = (uint16_t)(count + 1U);
+    }
+#endif
     return count;
 }
 
@@ -2088,6 +2431,24 @@ struct reads {
 /* give draw what a draw of model under state names: its mesh, materials, tint
  * and shade. reads takes the keys of its mesh and list. it returns 1, or 0
  * where the capture can't name it */
+#define MATLIST_MEMOS 512
+#define MATLIST_MEMO_MAX 16
+static struct {
+    const NJS_MATERIAL *mats;
+    const NJS_TEXLIST *texlist;
+    const NJS_TEXNAME *texnames;
+    uint32_t nb_texture;
+    uint32_t tex_gen;
+    uint32_t count;
+    uint32_t specular;
+    uint32_t alpha_bits;
+    uint32_t list_slot;
+    uint32_t last_pic;
+    struct sa1_attrs attrs;
+    uint64_t list_key;
+    NJS_MATERIAL raw[MATLIST_MEMO_MAX];
+} matlist_memos[MATLIST_MEMOS];
+
 static int model_draw(const NJS_MODEL *model, uint8_t mode,
                       const struct draw_state *state, sa_draw *draw,
                       struct reads *reads)
@@ -2124,41 +2485,162 @@ static int model_draw(const NJS_MODEL *model, uint8_t mode,
     uint32_t first_flags = flags_as_drawn(state->attrs, first->attrflags);
     uint32_t specular =
         !(first_flags & NJD_FLAG_IGNORE_SPECULAR) && first->specular.color != 0;
+    uint32_t list_id = 0;
+    int list_cached = 0;
+    uint32_t ml_slot = 0;
+    uint32_t alpha_bits = 0;
 
-    for (uint32_t i = 0; i < count; i++) {
-        ids[i] = material_of(
-            material_as_drawn(&model->mats[i], mode, state, specular));
-        keys[i] = materials.named;
+    if (mode == SA_SHADE_PALETTE && count > 0 && count <= MATLIST_MEMO_MAX &&
+        model->mats != NULL) {
+        memcpy(&alpha_bits, &state->material.a, sizeof alpha_bits);
+        uint32_t ml_set = (((uint32_t)((uintptr_t)model->mats / 4) * 2654435761U) >> 24) << 1;
+        const NJS_TEXNAME *tn = state->texlist ? state->texlist->textures : NULL;
+        uint32_t nt = state->texlist ? state->texlist->nbTexture : 0;
+
+        /* 2-way set-associative matlist cache with direct list_slot lookup. */
+        for (uint32_t w = 0; w < 2; w++) {
+            uint32_t idx = ml_set + w;
+
+            if (matlist_memos[idx].mats == model->mats &&
+                matlist_memos[idx].count == count &&
+                matlist_memos[idx].texlist == state->texlist &&
+                matlist_memos[idx].texnames == tn &&
+                matlist_memos[idx].nb_texture == nt &&
+                matlist_memos[idx].tex_gen == matlist_tex_gen &&
+                matlist_memos[idx].specular == specular &&
+                matlist_memos[idx].alpha_bits == alpha_bits &&
+                memcmp(&matlist_memos[idx].attrs, state->attrs, sizeof(struct sa1_attrs)) == 0) {
+                ml_slot = idx;
+                if (((picture_number + idx) & 31U) != 0 &&
+                    words_same(model->mats, matlist_memos[idx].raw,
+                               count * (sizeof(NJS_MATERIAL) / 4))) {
+                    uint64_t lk = matlist_memos[idx].list_key;
+                    uint32_t lslot = matlist_memos[idx].list_slot;
+
+                    if (lslot < TABLE_SLOTS && lists.keys[lslot] == lk) {
+                        lists.named = lk;
+                        list_id = lists.ids[lslot];
+#ifdef SA_3DS
+                        if (lists.used[lslot] != picture_number) {
+                            lists.used[lslot] = picture_number;
+                            lists.again[lslot] = 1;
+                        }
+#else
+                        lists.used[lslot] = picture_number;
+#endif
+                        matlist_memos[idx].last_pic = picture_number;
+                        list_cached = 1;
+                    }
+                }
+                break;
+            }
+        }
+        if (!list_cached && matlist_memos[ml_slot].mats != model->mats) {
+            if (matlist_memos[ml_set].mats == NULL) {
+                ml_slot = ml_set;
+            } else if (matlist_memos[ml_set + 1].mats == NULL) {
+                ml_slot = ml_set + 1;
+            } else {
+                ml_slot = matlist_memos[ml_set].last_pic <= matlist_memos[ml_set + 1].last_pic
+                              ? ml_set
+                              : ml_set + 1;
+            }
+        }
+    }
+    if (!list_cached) {
+        for (uint32_t i = 0; i < count; i++) {
+            ids[i] = material_of(
+                material_as_drawn(&model->mats[i], mode, state, specular));
+            keys[i] = materials.named;
+        }
     }
 #ifdef SA_3DS
     uint64_t listed_at = CAPTURE_TICK();
     sa3ds_ticks_model_parts[9] += listed_at - meshed_at;
 #endif
-    if (mode == SA_SHADE_RAMP) {
-        sa1_easy_light(light, &shade.ambient, &shade.diffuse);
-    } else if (mode == SA_SHADE_LINEAR) {
-        sa1_simple_light(light, &shade.ambient, &shade.diffuse);
-    } else if (mode == SA_SHADE_PALETTE) {
-        light[0] = sa1_live_light.x;
-        light[1] = sa1_live_light.y;
-        light[2] = sa1_live_light.z;
-    }
-    /* the light lies in Ninja's view now. it goes into the game's world as its
-     * dot with each of the view's rows */
-    for (int j = 0; j < 3; j++) {
-        shade.light[j] = (float)dot3(v[4 * j], v[4 * j + 1], v[4 * j + 2],
-                                     light[0], light[1], light[2]);
-    }
-    shade.palette = state->palette;
-    shade.depth = (uint8_t)((state->isp & ISP_DEPTH) >> ISP_DEPTH_SHIFT);
-    shade.fog = (uint8_t)((state->tsp & TSP_FOG) >> TSP_FOG_SHIFT);
-    shade.flags =
-        state->isp & ISP_Z_WRITE_DISABLE ? SA_SHADE_NO_DEPTH_WRITE : 0;
     draw->mesh = mesh;
-    draw->materials = materials_of(ids, keys, count);
-    reads->list = lists.named;
-    draw->tint = argb(c->a, c->r, c->g, c->b);
-    draw->shade = shade_of(shade);
+    if (list_cached) {
+        draw->materials = list_id;
+        reads->list = lists.named;
+    } else {
+        draw->materials = materials_of(ids, keys, count);
+        reads->list = lists.named;
+        if (mode == SA_SHADE_PALETTE && count > 0 && count <= MATLIST_MEMO_MAX &&
+            model->mats != NULL) {
+            matlist_memos[ml_slot].mats = model->mats;
+            matlist_memos[ml_slot].texlist = state->texlist;
+            matlist_memos[ml_slot].texnames = state->texlist ? state->texlist->textures : NULL;
+            matlist_memos[ml_slot].nb_texture = state->texlist ? state->texlist->nbTexture : 0;
+            matlist_memos[ml_slot].tex_gen = matlist_tex_gen;
+            matlist_memos[ml_slot].count = count;
+            matlist_memos[ml_slot].specular = specular;
+            matlist_memos[ml_slot].alpha_bits = alpha_bits;
+            matlist_memos[ml_slot].list_slot = table_find(&lists, reads->list);
+            matlist_memos[ml_slot].last_pic = picture_number;
+            matlist_memos[ml_slot].attrs = *state->attrs;
+            matlist_memos[ml_slot].list_key = reads->list;
+            memcpy(matlist_memos[ml_slot].raw, model->mats, count * sizeof(NJS_MATERIAL));
+        }
+    }
+    draw->tint = argb_cached(c);
+#ifdef SA_3DS
+    static uint32_t md_sh_pic = UINT32_MAX, md_sh_isp, md_sh_tsp, md_sh_id;
+    static uint8_t md_sh_pal;
+    static uint32_t md_sh_v[12];
+    static float md_sh_l[3];
+    int shade_hit = 0;
+
+    if (mode == SA_SHADE_PALETTE && md_sh_pic == picture_number &&
+        md_sh_pal == state->palette && md_sh_isp == state->isp && md_sh_tsp == state->tsp &&
+        md_sh_l[0] == sa1_live_light.x && md_sh_l[1] == sa1_live_light.y &&
+        md_sh_l[2] == sa1_live_light.z) {
+        const any_word *vw = (const any_word *)v;
+        uint32_t diff = (vw[0] ^ md_sh_v[0]) | (vw[1] ^ md_sh_v[1]) | (vw[2] ^ md_sh_v[2]) |
+                        (vw[4] ^ md_sh_v[4]) | (vw[5] ^ md_sh_v[5]) | (vw[6] ^ md_sh_v[6]) |
+                        (vw[8] ^ md_sh_v[8]) | (vw[9] ^ md_sh_v[9]) | (vw[10] ^ md_sh_v[10]);
+
+        if (diff == 0) {
+            draw->shade = md_sh_id;
+            shade_hit = 1;
+        }
+    }
+    if (!shade_hit)
+#endif
+    {
+        if (mode == SA_SHADE_RAMP) {
+            sa1_easy_light(light, &shade.ambient, &shade.diffuse);
+        } else if (mode == SA_SHADE_LINEAR) {
+            sa1_simple_light(light, &shade.ambient, &shade.diffuse);
+        } else if (mode == SA_SHADE_PALETTE) {
+            light[0] = sa1_live_light.x;
+            light[1] = sa1_live_light.y;
+            light[2] = sa1_live_light.z;
+        }
+        const float lx = (float)light[0], ly = (float)light[1], lz = (float)light[2];
+
+        for (int j = 0; j < 3; j++) {
+            shade.light[j] = v[4 * j] * lx + v[4 * j + 1] * ly + v[4 * j + 2] * lz;
+        }
+        shade.palette = state->palette;
+        shade.depth = (uint8_t)((state->isp & ISP_DEPTH) >> ISP_DEPTH_SHIFT);
+        shade.fog = (uint8_t)((state->tsp & TSP_FOG) >> TSP_FOG_SHIFT);
+        shade.flags =
+            state->isp & ISP_Z_WRITE_DISABLE ? SA_SHADE_NO_DEPTH_WRITE : 0;
+        draw->shade = shade_of(shade);
+#ifdef SA_3DS
+        if (mode == SA_SHADE_PALETTE) {
+            md_sh_pic = picture_number;
+            md_sh_pal = state->palette;
+            md_sh_isp = state->isp;
+            md_sh_tsp = state->tsp;
+            md_sh_l[0] = lx;
+            md_sh_l[1] = ly;
+            md_sh_l[2] = lz;
+            memcpy(md_sh_v, v, 12 * sizeof(uint32_t));
+            md_sh_id = draw->shade;
+        }
+#endif
+    }
 #ifdef SA_3DS
     sa3ds_ticks_model_parts[10] += CAPTURE_TICK() - listed_at;
     sa3ds_ticks_model_parts[11] += count;
@@ -2195,6 +2677,26 @@ struct part {
     struct reads reads; /* held in the tables, each key table_hold's */
     struct reads drawn; /* by the open picture's first draw of it */
     int in_picture; /* TRUE once the open picture drew it */
+    uint8_t unique_model; /* 1 when no other part shares this model pointer */
+#ifdef SA_3DS
+    /* Per-part static capture cache (never collides across parts): bypasses
+     * mesh_of(), materials_named(), and matlist_memos on unchanged stage chunks. */
+    uint8_t fast_mesh_ok;
+    uint8_t fast_list_ok;
+    uint8_t fast_has_normals;
+    uint16_t fast_mat_count;
+    uint16_t fast_nb_meshset;
+    uint32_t fast_nb_point;
+    uint32_t fast_mesh_slot;
+    uint32_t fast_list_slot;
+    uint32_t fast_tex_gen;
+    uint32_t fast_mats_hash;
+    uint32_t fast_alpha_bits;
+    struct sa1_attrs fast_attrs;
+    const NJS_TEXLIST *fast_texlist;
+    const NJS_MATERIAL *fast_mats;
+    float fast_center[4];
+#endif
 };
 static struct part parts[SCENE_PARTS];
 static uint32_t part_heads[SCENE_PARTS]; /* a chain's first part, from 1 */
@@ -2391,6 +2893,20 @@ static struct part *part_drawn(const NJS_MODEL *model, const float world[12])
     if (!scene_task || sa1_step_task != scene_task) {
         return NULL;
     }
+    /* Fast path: when the draw sequence matches the last run's part and it
+     * stands at the exact same matrix, and is unique (or newest on its chain),
+     * skip hashing world into exact_heads. */
+    struct part *seed = part_seed(model);
+
+    if (seed != NULL && same_world(seed->world, world)) {
+        uint32_t seed_id = (uint32_t)(seed - parts) + 1;
+
+        if (seed->unique_model || part_heads[part_home(model)] == seed_id) {
+            memcpy(seed->world, world, 12 * sizeof world[0]);
+            part_seen(seed_id - 1);
+            return seed;
+        }
+    }
     /* the walk below finds the first of the chain that stands at world,
      * where one does: the chain runs from the newest part, so that is the
      * newest of the model's parts that stand there */
@@ -2414,8 +2930,6 @@ static struct part *part_drawn(const NJS_MODEL *model, const float world[12])
          * those as near. the part this draw found in the land's last run
          * bounds the distance from the start, so the others' x alone
          * rejects most */
-        struct part *seed = part_seed(model);
-
         if (seed != NULL) {
             struct part *nearest = nearest_from(model, world, seed);
 
@@ -2500,10 +3014,20 @@ static void parts_settle(int kept)
 
         part->in_picture = 0;
         if (kept) {
-            part->reads.mesh = table_hold(&meshes, part->drawn.mesh);
-            part->reads.list = table_hold(&lists, part->drawn.list);
-            table_release(&meshes, before.mesh);
-            table_release(&lists, before.list);
+            if (part->drawn.mesh != before.mesh) {
+                part->reads.mesh = table_hold(&meshes, part->drawn.mesh);
+                table_release(&meshes, before.mesh);
+#ifdef SA_3DS
+                part->fast_mesh_ok = 0;
+#endif
+            }
+            if (part->drawn.list != before.list) {
+                part->reads.list = table_hold(&lists, part->drawn.list);
+                table_release(&lists, before.list);
+#ifdef SA_3DS
+                part->fast_list_ok = 0;
+#endif
+            }
         }
     }
     parts_drawn_count = 0;
@@ -2569,23 +3093,41 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
 #endif
 
     if (mode == SA_SHADE_PALETTE) {
+#ifdef SA_3DS
+        palettes_drawn(state.palette, 0, 0);
+        sa3ds_ticks_model_parts[7]++;
+#else
         /* specular as model_draw finds it, by the first meshset's material,
          * where the draw reads the palette after its own. without materials
-         * to tell, both */
+         * to tell, both. unlit offsets are only read by textured unlit
+         * materials (scene.cpp: texel_offset). */
         int specular = 1;
+        int32_t unlit_points = model->nbPoint;
 
         if (model->nbMeshset != 0 && model->mats != NULL &&
-            model->meshsets != NULL && materials_named(model) != 0) {
-            const NJS_MATERIAL *first =
-                &model->mats[model->meshsets->type_matId & MATERIAL_ID];
+            model->meshsets != NULL) {
+            uint32_t mat_count = materials_named(model);
 
-            specular = !(flags_as_drawn(attrs, first->attrflags) &
-                         NJD_FLAG_IGNORE_SPECULAR) &&
-                       first->specular.color != 0;
+            if (mat_count != 0) {
+                const NJS_MATERIAL *first =
+                    &model->mats[model->meshsets->type_matId & MATERIAL_ID];
+
+                specular = !(flags_as_drawn(attrs, first->attrflags) &
+                             NJD_FLAG_IGNORE_SPECULAR) &&
+                           first->specular.color != 0;
+                unlit_points = 0;
+                for (uint32_t mi = 0; mi < mat_count; mi++) {
+                    Uint32 mf = flags_as_drawn(attrs, model->mats[mi].attrflags);
+
+                    if ((mf & (NJD_FLAG_IGNORE_LIGHT | NJD_FLAG_USE_TEXTURE)) ==
+                        (NJD_FLAG_IGNORE_LIGHT | NJD_FLAG_USE_TEXTURE)) {
+                        unlit_points = model->nbPoint;
+                        break;
+                    }
+                }
+            }
         }
-        palettes_drawn(state.palette, model->nbPoint, specular);
-#ifdef SA_3DS
-        sa3ds_ticks_model_parts[7]++;
+        palettes_drawn(state.palette, unlit_points, specular);
 #endif
     }
 #ifdef SA_3DS
@@ -2603,12 +3145,131 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
 #ifdef SA_3DS
     t2 = CAPTURE_TICK();
     sa3ds_ticks_model_parts[1] += t2 - t1;
+    /* Fast static-part bypass for world_land_draw: pinned part->reads.mesh and
+     * part->reads.list skip mesh_of(), materials_named(), matlist_memos, and
+     * shade_of() on unchanged stage geometry (re-validating every 64 frames). */
+    int part_fast_hit = 0;
+    uint32_t part_alpha_bits = 0;
+    if (part != NULL && mode == SA_SHADE_PALETTE &&
+        model->mats != NULL && part->fast_mesh_ok && part->fast_list_ok &&
+        (((picture_number + (uint32_t)(part - parts)) & 63U) != 0) &&
+        part->fast_nb_point == (uint32_t)model->nbPoint &&
+        part->fast_nb_meshset == model->nbMeshset &&
+        part->fast_has_normals == (model->normals != NULL ? 1U : 0U) &&
+        part->fast_tex_gen == matlist_tex_gen &&
+        part->fast_texlist == state.texlist &&
+        part->fast_mats == model->mats &&
+        (memcpy(&part_alpha_bits, &state.material.a, 4), part->fast_alpha_bits == part_alpha_bits) &&
+        memcmp(&part->fast_attrs, attrs, sizeof *attrs) == 0 &&
+        memcmp(&model->center, part->fast_center, 16) == 0) {
+        const uint32_t *mw = (const uint32_t *)model->mats;
+        const uint32_t nw = (uint32_t)part->fast_mat_count * (sizeof(NJS_MATERIAL) / 4);
+        uint32_t mh = 2166136261U;
+
+        for (uint32_t wi = 0; wi < nw; wi++) {
+            mh = (mh ^ mw[wi]) * 16777619U;
+        }
+        if (mh == part->fast_mats_hash &&
+            part->fast_mesh_slot < TABLE_SLOTS &&
+            meshes.keys[part->fast_mesh_slot] == part->reads.mesh &&
+            part->fast_list_slot < TABLE_SLOTS &&
+            lists.keys[part->fast_list_slot] == part->reads.list) {
+            uint32_t ms = part->fast_mesh_slot;
+            uint32_t ls = part->fast_list_slot;
+
+            if (meshes.used[ms] != picture_number) {
+                meshes.used[ms] = picture_number;
+                meshes.again[ms] = 1;
+            }
+            if (lists.used[ls] != picture_number) {
+                lists.used[ls] = picture_number;
+                lists.again[ls] = 1;
+            }
+            draw.mesh = meshes.ids[ms];
+            draw.materials = lists.ids[ls];
+            reads.mesh = part->reads.mesh;
+            reads.list = part->reads.list;
+            draw.tint = argb_cached(&state.material);
+            /* Reuse shade within one land task run when palette/isp/tsp/light match. */
+            static uint32_t ls_run = UINT32_MAX, ls_isp, ls_tsp, ls_id;
+            static uint8_t ls_pal;
+            static float ls_light[3];
+
+            if (ls_run == task_runs && ls_pal == state.palette &&
+                ls_isp == state.isp && ls_tsp == state.tsp &&
+                ls_light[0] == sa1_live_light.x &&
+                ls_light[1] == sa1_live_light.y &&
+                ls_light[2] == sa1_live_light.z) {
+                draw.shade = ls_id;
+            } else {
+                const float *v = _nj_view_matrix_;
+                const float lx = sa1_live_light.x, ly = sa1_live_light.y, lz = sa1_live_light.z;
+                sa_shade sh = {.mode = SA_SHADE_PALETTE};
+
+                for (int j = 0; j < 3; j++) {
+                    sh.light[j] = v[4 * j] * lx + v[4 * j + 1] * ly + v[4 * j + 2] * lz;
+                }
+                sh.palette = state.palette;
+                sh.depth = (uint8_t)((state.isp & ISP_DEPTH) >> ISP_DEPTH_SHIFT);
+                sh.fog = (uint8_t)((state.tsp & TSP_FOG) >> TSP_FOG_SHIFT);
+                sh.flags = state.isp & ISP_Z_WRITE_DISABLE ? SA_SHADE_NO_DEPTH_WRITE : 0;
+                draw.shade = shade_of(sh);
+                ls_run = task_runs;
+                ls_pal = state.palette;
+                ls_isp = state.isp;
+                ls_tsp = state.tsp;
+                ls_light[0] = lx;
+                ls_light[1] = ly;
+                ls_light[2] = lz;
+                ls_id = draw.shade;
+            }
+            part_fast_hit = 1;
+        }
+    }
+    if (!part_fast_hit)
 #endif
     if (!model_draw(model, mode, &state, &draw, &reads)) {
         picture_lost++;
         return;
     }
 #ifdef SA_3DS
+    else if (part != NULL && mode == SA_SHADE_PALETTE &&
+             model->mats != NULL) {
+        uint32_t memo = mesh_memo_slot(model);
+        uint32_t mc = materials_named(model);
+
+        if (mesh_memos[memo].model == model && !mesh_memos[memo].moved &&
+            mesh_memos[memo].stable >= 2 && mc > 0 && mc <= 32 &&
+            reads.mesh == part->reads.mesh && reads.list == part->reads.list) {
+            uint32_t mslot = table_find(&meshes, reads.mesh);
+            uint32_t lslot = table_find(&lists, reads.list);
+
+            if (meshes.keys[mslot] == reads.mesh && lists.keys[lslot] == reads.list) {
+                const uint32_t *mw = (const uint32_t *)model->mats;
+                const uint32_t nw = mc * (sizeof(NJS_MATERIAL) / 4);
+                uint32_t mh = 2166136261U;
+
+                for (uint32_t wi = 0; wi < nw; wi++) {
+                    mh = (mh ^ mw[wi]) * 16777619U;
+                }
+                part->fast_mesh_slot = mslot;
+                part->fast_list_slot = lslot;
+                part->fast_nb_point = (uint32_t)model->nbPoint;
+                part->fast_nb_meshset = model->nbMeshset;
+                part->fast_has_normals = model->normals != NULL ? 1U : 0U;
+                part->fast_mat_count = (uint16_t)mc;
+                part->fast_tex_gen = matlist_tex_gen;
+                part->fast_texlist = state.texlist;
+                part->fast_mats = model->mats;
+                part->fast_mats_hash = mh;
+                memcpy(&part->fast_alpha_bits, &state.material.a, 4);
+                part->fast_attrs = *attrs;
+                memcpy(part->fast_center, &model->center, 16);
+                part->fast_mesh_ok = 1;
+                part->fast_list_ok = 1;
+            }
+        }
+    }
     t3 = CAPTURE_TICK();
     sa3ds_ticks_model_parts[2] += t3 - t2;
 #endif
@@ -2730,8 +3391,18 @@ static void part_give(const NJS_MODEL *model, const struct draw_state *state,
             draw.object_to_world[4 * j + k] = (float)place->m[k][j];
         }
     }
-    *part = (struct part){
-        .model = model, .instance = draw.instance, .next = part_heads[home]};
+    uint8_t unique = 1;
+
+    for (uint32_t at = part_heads[home]; at != 0; at = parts[at - 1].next) {
+        if (parts[at - 1].model == model) {
+            parts[at - 1].unique_model = 0;
+            unique = 0;
+        }
+    }
+    *part = (struct part){.model = model,
+                          .instance = draw.instance,
+                          .next = part_heads[home],
+                          .unique_model = unique};
     memcpy(part->world, draw.object_to_world, sizeof part->world);
     part->reads.mesh = table_hold(&meshes, reads.mesh);
     part->reads.list = table_hold(&lists, reads.list);

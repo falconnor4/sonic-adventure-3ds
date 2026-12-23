@@ -10,8 +10,8 @@
  * PowerVR sorts translucent fragments per pixel, which the PICA200 can't:
  * the scene sorts the blend list by triangle instead.
  *
- * the picture is the game's 640 by 480, squeezed onto the top screen's 400
- * by 240. the game draws 16:9 there, which is near the screen's 5:3 */
+ * the picture is the game's 640 by 480, projected onto the top screen's 400
+ * by 240. The 3DS build sets the wide window to the screen’s 5:3 */
 #include <errno.h>
 #include <malloc.h>
 #include <math.h>
@@ -32,6 +32,14 @@
 #include "pvr.h"
 #include "runtime.h"
 #include "sa_3ds.h"
+#include "save_file.h"
+#include "garden_view.h"
+#include "../native/vmu.h"
+
+/* the card's mini-game for the VMU GAME tab (engine/native/card.c) */
+extern "C" uint32_t native_card_game(uint8_t *out);
+extern "C" int native_card_game_store(const uint8_t *image);
+#include "font5x7.h"
 #include "sa_pc.h"
 #include "sa_sa1.h"
 #include "scene.h"
@@ -82,6 +90,29 @@ uint64_t merged_batches;
 extern "C" void C3Di_UpdateContext(void);
 extern "C" int sa3ds_uniforms_unchanged;
 
+#include "touch_camera.hpp"
+
+static TouchCamera orbit;
+static bool cancelOrbit;
+
+extern "C" int sa3ds_touch_read(int allowed, int *dx, int *dy, int *zoom)
+{
+    if (!allowed || !orbit.enabled) {
+        orbit.clear();
+        return 0;
+    }
+    orbit.active = true;
+    orbit.lastFrame = osGetTime();
+    if (cancelOrbit) return 0;
+    *dx = orbit.dx * orbit.sensitivity * orbit.sx;
+    *dy = orbit.dy * orbit.sensitivity * orbit.sy / 2;
+    *zoom = orbit.zoom * orbit.sensitivity;
+    int result = orbit.reset ? 3 : (orbit.drag || *dx || *dy || *zoom) ? 2 : 1;
+    orbit.dx = orbit.dy = orbit.zoom = 0;
+    orbit.reset = false;
+    return result;
+}
+
 namespace {
 
 /* the top screen, as the GPU's framebuffer holds it: 240 wide and 400 tall,
@@ -123,6 +154,7 @@ constexpr uint32_t MOST_CORNERS_OLD_RESIDENT = 1U << 15;
 uint32_t resident_corners = 0;
 /* the resident area lies in VRAM, which needs no flush of the CPU's cache */
 bool lit_in_vram = false;
+uint32_t vram_fallback_textures = 0;
 constexpr uint32_t NO_VIEW = UINT32_MAX;
 /* the most materials a draw's list may hold */
 constexpr uint32_t MOST_MATERIALS = 4096;
@@ -144,10 +176,19 @@ constexpr int BOTTOM_H = 240;
  * picture's pixel at 0.625, so they show 1.6 times as large. the rest of the
  * 2D, a tally's or a menu's, stays on the top screen where the game drew it */
 constexpr float HUD_SCALE = 1.0F;
+/* where the HUD goes in play: by default it stays on the top screen, each
+ * sprite drawn toward its anchor (a third of the picture's width or height
+ * from its edge, else its middle) at sa3ds_hud_scale percent, which leaves
+ * the bottom screen to the VMU. settings.txt's "hud bottom" moves it to the
+ * bottom screen as above, and "hudscale N" sets the percent */
+extern "C" int sa3ds_hud_bottom, sa3ds_hud_scale;
+int sa3ds_hud_bottom = 0, sa3ds_hud_scale = 80;
 /* the sound's buffers on the DSP, and the frames of two samples each holds:
  * four of 1024 frames keep some 90 ms ahead of the DSP */
 constexpr uint32_t AUDIO_BUFFERS = 4;
 constexpr uint32_t AUDIO_FRAMES = 1024;
+constexpr uint32_t STREAM_HW_FRAMES = 2048;
+constexpr uint32_t STREAM_HW_COUNT = pc::STREAMS;
 
 /* a corner as the GPU takes it: clip space, uv, and RGBA bytes */
 struct Corner {
@@ -159,14 +200,30 @@ struct Corner {
 struct Texture {
     C3D_Tex tex;
     bool live = false;
+    uint8_t burst_ok = 0;
+    uint32_t last_sample = UINT32_MAX;
     sa3ds_texture_commands commands;
 };
+
+inline bool same_state_words(const pc::State &a, const pc::State &b)
+{
+    static_assert(sizeof(pc::State) == 20, "state is five words");
+    uint32_t x[5], y[5];
+
+    memcpy(x, &a, sizeof x);
+    memcpy(y, &b, sizeof y);
+    return ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]) |
+            (x[4] ^ y[4])) == 0;
+}
 
 struct Resource {
     pc::MeshView mesh;
     const sa_material *materials = nullptr;
     uint32_t material_count = 0;
     uint32_t texture = 0; /* its index in textures, from 1 */
+    uint32_t resolved_gen = 0;
+    bool resolved_ok = false;
+    std::vector<uint32_t> resolved_textures;
 };
 
 struct Backend {
@@ -213,12 +270,17 @@ struct Backend {
     /* textures by index - 1, and the indices free for reuse. a texture
      * released goes once the GPU's last picture is drawn */
     std::vector<Texture> textures;
+    std::vector<uint8_t> texture_alphas;
     std::vector<uint32_t> free_textures;
     std::vector<uint32_t> dying_textures;
+    void *vram_stage = nullptr; /* persistent 16 KB linear buffer for VRAM DMA fallback */
     pc::Scene scene;
     sa::Arena *picture = nullptr;
     sa_shade shades[256];
     uint32_t shade_count = 0;
+    uint32_t last_shade_id = UINT32_MAX;
+    const sa_shade *last_shade = nullptr;
+    uint32_t texture_gen = 1;
     const sa_lights *lights[64];
     uint32_t light_count = 0;
     uint32_t views[SA_VIEWS + 1];
@@ -238,6 +300,16 @@ struct Backend {
     LightEvent audio_due;
     ndspWaveBuf waves[AUDIO_BUFFERS];
     int16_t *wave_data = nullptr;
+    /* Hardware NDSP channels 1..2 for the 2 ADX music/voice streams */
+    bool hw_streams = false;
+    int16_t *stream_wave_data = nullptr;
+    ndspWaveBuf stream_waves[STREAM_HW_COUNT][AUDIO_BUFFERS] = {};
+    uint32_t stream_serial[STREAM_HW_COUNT] = {};
+    uint32_t stream_rate[STREAM_HW_COUNT] = {};
+    uint32_t stream_channels[STREAM_HW_COUNT] = {};
+    bool stream_active[STREAM_HW_COUNT] = {};
+    float stream_gain[STREAM_HW_COUNT] = {};
+    bool stream_mono[STREAM_HW_COUNT] = {};
 };
 
 void open_sound(Backend &b);
@@ -285,11 +357,16 @@ bool texture_of(sa_engine &engine, sa_handle handle, uint32_t &texture)
     return true;
 }
 
-const sa_shade *shade_of(const Backend &b, uint32_t id)
+const sa_shade *shade_of(Backend &b, uint32_t id)
 {
+    if (b.last_shade != nullptr && b.last_shade_id == id) {
+        return b.last_shade;
+    }
     for (uint32_t i = b.shade_count; i > 0; i--) {
         if (b.shades[i - 1].shade == id) {
-            return &b.shades[i - 1];
+            b.last_shade_id = id;
+            b.last_shade = &b.shades[i - 1];
+            return b.last_shade;
         }
     }
     return nullptr;
@@ -340,17 +417,144 @@ bool pvr_file(const void *data, uint32_t size, pc::Image &image)
 }
 
 /* a texture's place among the backend's */
-uint32_t keep_texture(Backend &b, const Texture &made)
+uint32_t keep_texture(Backend &b, const Texture &made, uint8_t alpha_kind)
 {
     if (!b.free_textures.empty()) {
         uint32_t index = b.free_textures.back();
 
         b.free_textures.pop_back();
         b.textures[index - 1] = made;
+        b.texture_alphas[index - 1] = alpha_kind;
+        b.scene.texture_alphas(b.texture_alphas.data(), b.texture_alphas.size());
         return index;
     }
     b.textures.push_back(made);
+    b.texture_alphas.push_back(alpha_kind);
+    b.scene.texture_alphas(b.texture_alphas.data(), b.texture_alphas.size());
     return (uint32_t)b.textures.size();
+}
+
+static constexpr uint32_t VRAM_STAGE_BYTES = 16384U;
+
+static bool dma_upload_vram(Backend &b, const uint8_t *src, uint8_t *dst, uint32_t bytes)
+{
+    uint32_t chunk = std::min<uint32_t>(bytes, VRAM_STAGE_BYTES);
+    void *stage = b.vram_stage;
+    bool owned = false;
+
+    if (stage == nullptr) {
+        while (chunk >= 1024U) {
+            stage = linearAlloc(chunk);
+            if (stage != nullptr) {
+                owned = true;
+                break;
+            }
+            chunk >>= 1;
+        }
+        if (stage == nullptr && bytes < 1024U) {
+            stage = linearAlloc(bytes);
+            chunk = bytes;
+            owned = (stage != nullptr);
+        }
+    }
+    if (stage == nullptr) {
+        return false;
+    }
+    for (uint32_t off = 0; off < bytes; off += chunk) {
+        uint32_t n = std::min(chunk, bytes - off);
+
+        memcpy(stage, src + off, n);
+        GSPGPU_FlushDataCache(stage, n);
+        GX_RequestDma(static_cast<u32 *>(stage), reinterpret_cast<u32 *>(dst + off), n);
+        gspWaitForDMA();
+    }
+    if (owned) {
+        linearFree(stage);
+    }
+    return true;
+}
+
+static uint8_t classify_etc1a4_alpha(const uint8_t *texels, uint32_t bytes)
+{
+    bool opaque = true;
+    bool binary = true;
+
+    for (uint32_t off = 0; off + 16 <= bytes; off += 16) {
+        for (uint32_t k = 0; k < 8; k++) {
+            uint8_t b = texels[off + k];
+
+            if (b != 0xFF) {
+                opaque = false;
+                uint8_t lo = b & 0x0F;
+                uint8_t hi = b >> 4;
+
+                if ((lo != 0x0 && lo != 0xF) || (hi != 0x0 && hi != 0xF)) {
+                    return pc::Scene::TEX_ALPHA_TRANSLUCENT;
+                }
+            }
+        }
+    }
+    return opaque ? pc::Scene::TEX_ALPHA_OPAQUE
+         : binary ? pc::Scene::TEX_ALPHA_CUTOUT
+                  : pc::Scene::TEX_ALPHA_TRANSLUCENT;
+}
+
+static uint8_t format_alpha_kind(uint32_t format, const uint8_t *texels, uint32_t bytes)
+{
+    if (format == TEXELS_RGB565 || format == TEXELS_ETC1) {
+        return pc::Scene::TEX_ALPHA_OPAQUE;
+    }
+    if (format == TEXELS_RGBA5551) {
+        return pc::Scene::TEX_ALPHA_CUTOUT;
+    }
+    if (format == TEXELS_ETC1A4) {
+        return classify_etc1a4_alpha(texels, bytes);
+    }
+    return pc::Scene::TEX_ALPHA_TRANSLUCENT;
+}
+
+/* Free textures retired by sa_resource_release once the GPU has finished
+ * reading them. Only wait for the GPU when called on the OOM retry path. */
+void flush_dying_textures(Backend &b, bool sync_gpu)
+{
+    if (b.dying_textures.empty()) {
+        return;
+    }
+    if (sync_gpu) {
+        gspWaitForP3D();
+    }
+    for (uint32_t index : b.dying_textures) {
+        C3D_TexDelete(&b.textures[index - 1].tex);
+        b.textures[index - 1].live = false;
+        b.textures[index - 1].burst_ok = 0;
+        b.textures[index - 1].last_sample = UINT32_MAX;
+        b.texture_alphas[index - 1] = pc::Scene::TEX_ALPHA_TRANSLUCENT;
+        b.free_textures.push_back(index);
+    }
+    b.dying_textures.clear();
+}
+
+static bool alloc_texture_mem(Backend &b, C3D_Tex &tex, uint16_t w, uint16_t h,
+                              GPU_TEXCOLOR fmt, bool &in_vram)
+{
+    in_vram = false;
+    if (C3D_TexInit(&tex, w, h, fmt)) {
+        return true;
+    }
+    /* During stage/train transitions, old textures sit in dying_textures until
+     * the next render() frame. Flush them now so linear RAM recovers before
+     * spilling to VRAM (where a DMA staging buffer still needs linear RAM). */
+    if (!b.dying_textures.empty() && b.picture == nullptr) {
+        flush_dying_textures(b, true);
+        if (C3D_TexInit(&tex, w, h, fmt)) {
+            return true;
+        }
+    }
+    if (C3D_TexInitVRAM(&tex, w, h, fmt)) {
+        in_vram = true;
+        return true;
+    }
+    return false;
 }
 
 /* image as a texture of the GPU's, as texels.h makes one: a power of two on
@@ -362,16 +566,83 @@ bool make_texture(Backend &b, const pc::Image &image, uint32_t &index)
     uint32_t format = texels_format16(image.rgba.data(), image.width, image.height);
     static uint32_t columns[1024];
     Texture made;
+    bool in_vram = false;
 
-    if (!C3D_TexInit(&made.tex, (u16)w, (u16)h, (GPU_TEXCOLOR)format)) {
+    if (!alloc_texture_mem(b, made.tex, (u16)w, (u16)h, (GPU_TEXCOLOR)format, in_vram)) {
         return false;
     }
-    texels_make16(image.rgba.data(), image.width, image.height, format,
-                  static_cast<uint16_t *>(made.tex.data), w, h, columns);
-    C3D_TexFlush(&made.tex);
+    if (in_vram) {
+        uint32_t bytes = w * h * 2U;
+        uint16_t *stage = static_cast<uint16_t *>(linearAlloc(bytes));
+
+        if (stage != nullptr) {
+            texels_make16(image.rgba.data(), image.width, image.height, format,
+                          stage, w, h, columns);
+            GSPGPU_FlushDataCache(stage, bytes);
+            GX_RequestDma(reinterpret_cast<u32 *>(stage), static_cast<u32 *>(made.tex.data), bytes);
+            gspWaitForDMA();
+            linearFree(stage);
+        } else {
+            /* Linear RAM too fragmented for a full staging buffer: convert and
+             * upload in 8-row Morton tile strips (at most 16 KB for 1024-wide). */
+            static const TexelsMorton morton;
+            uint32_t strip_bytes = w * 8U * 2U;
+            bool owned_strip = false;
+            uint16_t *strip = strip_bytes <= VRAM_STAGE_BYTES
+                                  ? static_cast<uint16_t *>(b.vram_stage)
+                                  : nullptr;
+
+            if (strip == nullptr) {
+                strip = static_cast<uint16_t *>(linearAlloc(strip_bytes));
+                owned_strip = (strip != nullptr);
+            }
+            if (strip == nullptr) {
+                C3D_TexDelete(&made.tex);
+                return false;
+            }
+            for (uint32_t x = 0; x < w; x++) {
+                columns[x] = image.width == w ? x : x * image.width / w;
+            }
+            for (uint32_t gy_base = 0; gy_base < h; gy_base += 8) {
+                for (uint32_t ly = 0; ly < 8; ly++) {
+                    uint32_t gy = gy_base + ly;
+                    uint32_t y = h - 1 - gy;
+                    const uint8_t *line = &image.rgba[(size_t)(image.height == h ? y : y * image.height / h) * image.width * 4];
+                    const uint8_t *place = &morton.at[ly * 8];
+
+                    for (uint32_t x = 0; x < w; x++) {
+                        const uint8_t *p = &line[columns[x] * 4];
+                        uint16_t v;
+
+                        if (format == TEXELS_RGB565) {
+                            v = (uint16_t)((p[0] >> 3) << 11 | (p[1] >> 2) << 5 | p[2] >> 3);
+                        } else if (format == TEXELS_RGBA5551) {
+                            v = (uint16_t)((p[0] >> 3) << 11 | (p[1] >> 3) << 6 | (p[2] >> 3) << 1 | (p[3] >> 7));
+                        } else {
+                            v = (uint16_t)((p[0] >> 4) << 12 | (p[1] >> 4) << 8 | (p[2] >> 4) << 4 | p[3] >> 4);
+                        }
+                        strip[(x >> 3) * 64 + place[x & 7]] = v;
+                    }
+                }
+                GSPGPU_FlushDataCache(strip, strip_bytes);
+                GX_RequestDma(reinterpret_cast<u32 *>(strip),
+                              reinterpret_cast<u32 *>(static_cast<uint8_t *>(made.tex.data) + (size_t)gy_base * w * 2U),
+                              strip_bytes);
+                gspWaitForDMA();
+            }
+            if (owned_strip) {
+                linearFree(strip);
+            }
+        }
+        vram_fallback_textures++;
+    } else {
+        texels_make16(image.rgba.data(), image.width, image.height, format,
+                      static_cast<uint16_t *>(made.tex.data), w, h, columns);
+        C3D_TexFlush(&made.tex);
+    }
     made.live = true;
     made.commands = sa3ds_make_texture_commands(made.tex);
-    index = keep_texture(b, made);
+    index = keep_texture(b, made, format_alpha_kind(format, nullptr, 0));
     return true;
 }
 
@@ -379,19 +650,30 @@ bool make_texture(Backend &b, const pc::Image &image, uint32_t &index)
 bool copy_texture(Backend &b, const sa_gpu_texels &head, const uint8_t *texels, uint32_t &index)
 {
     Texture made;
+    bool in_vram = false;
+    uint32_t bytes = texels_bytes(head.width, head.height, head.format);
 
     sa3ds_texture_step = 3;
-    if (!C3D_TexInit(&made.tex, head.width, head.height, (GPU_TEXCOLOR)head.format)) {
+    if (!alloc_texture_mem(b, made.tex, head.width, head.height, (GPU_TEXCOLOR)head.format, in_vram)) {
         return false;
     }
     sa3ds_texture_step = 4;
-    memcpy(made.tex.data, texels, texels_bytes(head.width, head.height, head.format));
-    sa3ds_texture_step = 5;
-    C3D_TexFlush(&made.tex);
+    if (in_vram) {
+        if (!dma_upload_vram(b, texels, static_cast<uint8_t *>(made.tex.data), bytes)) {
+            C3D_TexDelete(&made.tex);
+            sa3ds_texture_step = 2;
+            return false;
+        }
+        vram_fallback_textures++;
+    } else {
+        memcpy(made.tex.data, texels, bytes);
+        sa3ds_texture_step = 5;
+        C3D_TexFlush(&made.tex);
+    }
     sa3ds_texture_step = 2;
     made.live = true;
     made.commands = sa3ds_make_texture_commands(made.tex);
-    index = keep_texture(b, made);
+    index = keep_texture(b, made, format_alpha_kind(head.format, texels, bytes));
     return true;
 }
 
@@ -439,8 +721,10 @@ GPU_TEXTURE_WRAP_PARAM wrap(uint32_t sample, uint32_t clamp, uint32_t flip)
 void combine(uint32_t flags, bool textured, bool lit = false)
 {
     C3D_TexEnv *env = C3D_GetTexEnv(0);
-    /* a lit draw's point color is its palette's, the second texture's */
-    const GPU_TEVSRC color = lit ? GPU_TEXTURE1 : GPU_PRIMARY_COLOR;
+    /* a lit draw's point color is its palette's, the second texture's, except
+     * under BATCH_WHITE where lit.v.pica's primary color is already white */
+    const GPU_TEVSRC color =
+        (lit && !(flags & pc::BATCH_WHITE)) ? GPU_TEXTURE1 : GPU_PRIMARY_COLOR;
 
     C3D_TexEnvInit(env);
     if (!textured) {
@@ -451,11 +735,12 @@ void combine(uint32_t flags, bool textured, bool lit = false)
     }
     bool decal = (flags & pc::BATCH_DECAL) != 0;
     bool opaque = (flags & pc::BATCH_OPAQUE) != 0;
+    bool cutout = (flags & pc::BATCH_CUTOUT) != 0;
 
     C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, color,
                   color);
     C3D_TexEnvFunc(env, C3D_RGB, decal ? GPU_REPLACE : GPU_MODULATE);
-    if (opaque) {
+    if (opaque && !cutout) {
         C3D_TexEnvSrc(env, C3D_Alpha, decal ? GPU_CONSTANT : color,
                       color, color);
         C3D_TexEnvColor(env, 0xffffffff);
@@ -608,60 +893,67 @@ bool resident_upload(void *context, uint32_t slot, const pc::LitCorner *corners,
  * the light (4) and the env map's rows (8). false where one isn't sendable's,
  * finite and short of 2^24: the shader multiplies a corner by the rows, as it
  * does a world corner by world_place's, which hold to the same bound */
-bool resident_rows(const Backend &b, const float *w, const float *l, float *out)
+bool resident_rows(const Backend &b, const float *w, const float *l, float *out, bool need_env)
 {
     /* in floats: the PICA200 takes the rows in 24 bits, and the draw's point
      * goes less the camera's before any product, so a far point keeps its
      * place. the VFP's doubles took 1% of an Old 3DS frame here */
-    const float t[3] = {w[3] - b.camera[0], w[7] - b.camera[1], w[11] - b.camera[2]};
+    const float t0 = w[3] - b.camera[0];
+    const float t1 = w[7] - b.camera[1];
+    const float t2 = w[11] - b.camera[2];
+    const float inv_scale = 1.0F / pc::LIT_NORMAL_SCALE;
 
     for (int i = 0; i < 4; i++) {
         const float *p = &b.world_place[i * 4];
+        const float p0 = p[0], p1 = p[1], p2 = p[2];
 
-        out[i * 4] = p[0] * w[0] + p[1] * w[4] + p[2] * w[8];
-        out[i * 4 + 1] = p[0] * w[1] + p[1] * w[5] + p[2] * w[9];
-        out[i * 4 + 2] = p[0] * w[2] + p[1] * w[6] + p[2] * w[10];
-        out[i * 4 + 3] = p[0] * t[0] + p[1] * t[1] + p[2] * t[2] + p[3];
+        out[i * 4] = p0 * w[0] + p1 * w[4] + p2 * w[8];
+        out[i * 4 + 1] = p0 * w[1] + p1 * w[5] + p2 * w[9];
+        out[i * 4 + 2] = p0 * w[2] + p1 * w[6] + p2 * w[10];
+        out[i * 4 + 3] = p0 * t0 + p1 * t1 + p2 * t2 + p[3];
     }
-    /* the normals come times LIT_NORMAL_SCALE, so the light goes divided by
-     * it. the palette's row's middle, of the texture's 8. the PICA200's t
-     * runs up from the texture's last row in memory, where palette_texture
-     * writes palette 7 */
-    out[16] = l[0] / pc::LIT_NORMAL_SCALE;
-    out[17] = l[1] / pc::LIT_NORMAL_SCALE;
-    out[18] = l[2] / pc::LIT_NORMAL_SCALE;
+    /* the normals come times LIT_NORMAL_SCALE, so the light goes multiplied
+     * by 1/LIT_NORMAL_SCALE. the palette's row's middle, of the texture's 8 */
+    out[16] = l[0] * inv_scale;
+    out[17] = l[1] * inv_scale;
+    out[18] = l[2] * inv_scale;
     out[19] = (7.5F - l[3]) * 0.125F;
-    /* the env map's rows: the view's first two rows times the draw's turn,
-     * which Scene::placed applies to a normal in two steps */
+    {
+        /* IEEE-754 finite & |x| < 2^24 check across all 20 words without VFP
+         * compare/branch overhead: exponent bits < 0x4b800000U rejects NaN,
+         * Inf, and any |x| >= 0x1p24F in one check. */
+        uint32_t words[20];
+
+        memcpy(words, out, sizeof words);
+        for (int i = 0; i < 20; i++) {
+            if ((words[i] & 0x7f800000U) >= 0x4b800000U) {
+                return false;
+            }
+        }
+    }
+    if (!need_env) {
+        return true;
+    }
+    /* the env map's rows: the view's first two rows times the draw's turn */
     const float *v = b.scene.world_to_view();
 
     for (int r = 0; r < 2; r++) {
+        const float vr0 = v[r * 4] * inv_scale;
+        const float vr1 = v[r * 4 + 1] * inv_scale;
+        const float vr2 = v[r * 4 + 2] * inv_scale;
+
         for (int k = 0; k < 3; k++) {
-            out[20 + r * 4 + k] =
-                (v[r * 4] * w[k] + v[r * 4 + 1] * w[4 + k] + v[r * 4 + 2] * w[8 + k]) /
-                pc::LIT_NORMAL_SCALE;
+            out[20 + r * 4 + k] = vr0 * w[k] + vr1 * w[4 + k] + vr2 * w[8 + k];
         }
         out[20 + r * 4 + 3] = 0.0F;
-    }
-    for (int i = 0; i < 28; i += 4) {
-        if (!sendable(out[i], out[i + 1], out[i + 2]) || !sendable(out[i + 3], 0.0F, 0.0F)) {
+        if (!sendable(out[20 + r * 4], out[20 + r * 4 + 1], out[20 + r * 4 + 2])) {
             return false;
         }
     }
     return true;
 }
 
-/* place's rows for a resident draw, as resident_rows made them: the
- * picture's world rows times its own matrix, its point less the camera's in
- * the CPU's full floats, as place subtracts it from a world corner. then its
- * light, l in the draw's own space and the palette's row. they go straight
- * into the command buffer, the four rows and the light in one write where the
- * shader keeps them together, as citro3d's C3D_UpdateUniforms writes a run of
- * dirty uniforms. citro3d's own copy takes the same values, left clean: a
- * later upload sends what the GPU holds, and no draw of a resident run scans
- * the uniforms for dirty ones
- * (github.com/devkitPro/citro3d/blob/v1.7.1/source/uniforms.c) */
-void send_resident_uniforms(const Backend &b, const float *made)
+void send_resident_uniforms(const Backend &b, const float *made, bool send_env)
 {
     C3D_FVec *rows = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_place];
     C3D_FVec *light = &C3D_FVUnif[GPU_VERTEX_SHADER][b.lit_light];
@@ -677,20 +969,44 @@ void send_resident_uniforms(const Backend &b, const float *made)
     light->y = made[17];
     light->z = made[18];
     light->w = made[19];
-    for (int r = 0; r < 2; r++) {
-        env[r].x = made[20 + r * 4];
-        env[r].y = made[21 + r * 4];
-        env[r].z = made[22 + r * 4];
-        env[r].w = made[23 + r * 4];
+    if (send_env) {
+        for (int r = 0; r < 2; r++) {
+            env[r].x = made[20 + r * 4];
+            env[r].y = made[21 + r * 4];
+            env[r].z = made[22 + r * 4];
+            env[r].w = made[23 + r * 4];
+        }
+        if (b.lit_light == b.lit_place + 4 && b.lit_env == b.lit_place + 5) {
+            GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_place);
+            GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(rows), 28);
+            return;
+        }
     }
-    if (b.lit_light == b.lit_place + 4 && b.lit_env == b.lit_place + 5) {
+    if (!send_env && b.lit_light == b.lit_place + 4 && gpuCmdBufOffset + 24 <= gpuCmdBufSize) {
+        const auto *w = reinterpret_cast<const uint32_t *>(rows);
+        uint32_t *dst = gpuCmdBuf + gpuCmdBufOffset;
+
+        dst[0] = 0x80000000U | (u32)b.lit_place;
+        dst[1] = GPUCMD_HEADER(0, 15, GPUREG_VSH_FLOATUNIFORM_CONFIG);
+        dst[2] = w[0];
+        dst[3] = GPUCMD_HEADER(0, 15, GPUREG_VSH_FLOATUNIFORM_DATA) | (19U << 20);
+        for (int i = 1; i < 20; i++) {
+            dst[3 + i] = w[i];
+        }
+        dst[23] = 0;
+        gpuCmdBufOffset += 24;
+        return;
+    }
+    if (b.lit_light == b.lit_place + 4) {
         GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_place);
-        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(rows), 28);
+        GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(rows), 20);
     } else {
         GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_place);
         GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(rows), 16);
         GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_light);
         GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(light), 4);
+    }
+    if (send_env) {
         GPUCMD_AddWrite(GPUREG_VSH_FLOATUNIFORM_CONFIG, 0x80000000U | (u32)b.lit_env);
         GPUCMD_AddWrites(GPUREG_VSH_FLOATUNIFORM_DATA, reinterpret_cast<u32 *>(env), 8);
     }
@@ -975,7 +1291,12 @@ void draw_triangles(uint32_t *packet, bool &ready, uint32_t first, uint32_t coun
     sa3ds_uniforms_unchanged = !uniforms_changed;
     C3Di_UpdateContext();
     sa3ds_uniforms_unchanged = 0;
-    GPUCMD_AddRawCommands(packet, 22);
+    if (gpuCmdBufOffset + 22 <= gpuCmdBufSize) {
+        memcpy(gpuCmdBuf + gpuCmdBufOffset, packet, 22 * sizeof(uint32_t));
+        gpuCmdBufOffset += 22;
+    } else {
+        GPUCMD_AddRawCommands(packet, 22);
+    }
 }
 
 /* a single-sided face that turns away goes, as the PC's raster drops it: its
@@ -994,7 +1315,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
     bool resident_bad = false;
     float resident_made[28];
     uint32_t bound = UINT32_MAX, sampled = UINT32_MAX, combined = UINT32_MAX;
-    uint32_t blended = UINT32_MAX, tested = UINT32_MAX;
+    uint32_t blended = UINT32_MAX, tested = UINT32_MAX, alpha_tested = UINT32_MAX;
     bool packet_ready = false;
     uint32_t packet[] = {
         GPU_TRIANGLES, GPUCMD_HEADER(0, 2, GPUREG_PRIMITIVE_CONFIG),
@@ -1011,12 +1332,24 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
     };
     int culled = 0;
     bool lit_bound = false; /* the lit shader's program and buffers are bound */
+    bool palette_bound = false;
     int env_sent = -1; /* the sel last sent: 0 the mesh's uv, 1 the env map's */
+    const uint32_t cmdbuf_limit = static_cast<uint32_t>(gpuCmdBufSize * CMDBUF_FULL);
+    constexpr uint32_t MAX_BURST_TAIL = 44;
+    bool burst_prefix_ready = false;
+    uint32_t burst_tex_w1 = 0, burst_tex_w7 = 0, burst_tail_len = 0;
+    uint32_t burst_tail[MAX_BURST_TAIL]{};
+    bool lit_burst_prefix_ready = false;
+    uint32_t lit_burst_tex_w1 = 0, lit_burst_tex_w7 = 0, lit_burst_tail_len = 0;
+    uint32_t lit_burst_tail[MAX_BURST_TAIL]{};
+    bool resident_env_ready = false;
 
-    for (const Placed &p : placed) {
+    for (size_t idx = 0; idx < placed.size(); idx++) {
+        const Placed &p = placed[idx];
         const pc::Batch &batch = *p.batch;
         const pc::State &s = batch.state;
         bool lit = (s.flags & pc::BATCH_RESIDENT) != 0;
+        bool program_switched = false;
 
         if (lit != lit_bound) {
             /* each program keeps its own uniforms' places: the next batch
@@ -1024,15 +1357,17 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             C3D_BindProgram(lit ? &b.lit_program : &b.program);
             C3D_SetAttrInfo(lit ? &b.lit_attributes : &b.attributes);
             C3D_SetBufInfo(lit ? &b.lit_buffers : &b.buffers);
-            if (lit && b.palette_made) {
+            if (lit && b.palette_made && !palette_bound) {
                 C3D_TexBind(1, &b.palette_tex);
+                palette_bound = true;
             }
             lit_bound = lit;
+            program_switched = true;
             env_sent = -1;
             placed_world = -1;
+            resident_env_ready = false;
             shown = NAN;
             combined = UINT32_MAX;
-            packet_ready = false;
         }
         float shift = s.flags & pc::BATCH_SCREEN ? 0.0F : separation;
         int world = (s.flags & pc::BATCH_SCREEN) ? 0 : 1;
@@ -1041,17 +1376,20 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             continue;
         }
 
-        bool uniforms_changed = false;
+        bool uniforms_changed = program_switched;
         bool resident_due = false;
+        bool need_env = (s.flags & pc::BATCH_ENV) != 0;
         if (s.flags & pc::BATCH_RESIDENT) {
             /* each resident draw's own rows; the next batch sets its own. a
              * draw whose rows the GPU can't take goes undrawn, as guard
              * collapses a placed triangle it can't take */
-            if (placed_world != 2 + (int)s.reserved) {
+            if (placed_world != 2 + (int)s.reserved || (need_env && !resident_env_ready)) {
                 resident_due = true;
                 placed_world = 2 + (int)s.reserved;
+                resident_env_ready = need_env;
                 resident_bad = !resident_rows(b, b.scene.resident_world(s.reserved),
-                                              b.scene.resident_light(s.reserved), resident_made);
+                                              b.scene.resident_light(s.reserved), resident_made,
+                                              need_env);
                 if (resident_bad) {
                     unsent_triangles += p.count / 3;
                 }
@@ -1074,27 +1412,39 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
                         b.textures[s.texture - 1].live;
 
         if (textured && (s.texture != bound || s.sample != sampled)) {
-            C3D_Tex *tex = &b.textures[s.texture - 1].tex;
-            GPU_TEXTURE_FILTER_PARAM filter =
-                (s.sample & pc::SAMPLE_FILTER) == SA_FILTER_POINT ? GPU_NEAREST
-                                                                  : GPU_LINEAR;
+            Texture &trec = b.textures[s.texture - 1];
+            C3D_Tex *tex = &trec.tex;
 
-            C3D_TexSetFilter(tex, filter, filter);
-            C3D_TexSetWrap(tex,
-                           wrap(s.sample, pc::SAMPLE_CLAMP_U, pc::SAMPLE_FLIP_U),
-                           wrap(s.sample, pc::SAMPLE_CLAMP_V, pc::SAMPLE_FLIP_V));
+            if (s.sample != trec.last_sample) {
+                GPU_TEXTURE_FILTER_PARAM filter =
+                    (s.sample & pc::SAMPLE_FILTER) == SA_FILTER_POINT ? GPU_NEAREST
+                                                                      : GPU_LINEAR;
+
+                C3D_TexSetFilter(tex, filter, filter);
+                C3D_TexSetWrap(tex,
+                               wrap(s.sample, pc::SAMPLE_CLAMP_U, pc::SAMPLE_FLIP_U),
+                               wrap(s.sample, pc::SAMPLE_CLAMP_V, pc::SAMPLE_FLIP_V));
+                trec.commands.words[3] = tex->param;
+                trec.last_sample = s.sample;
+            }
             C3D_TexBind(0, tex);
             batch_counts[1]++;
             bound = s.texture;
             sampled = s.sample;
         }
-        uint32_t combine_key = (s.flags & (pc::BATCH_DECAL | pc::BATCH_OPAQUE)) |
+        uint32_t combine_key = (s.flags & (pc::BATCH_DECAL | pc::BATCH_OPAQUE | pc::BATCH_WHITE | pc::BATCH_CUTOUT)) |
                                (textured ? 1U << 31 : 0) | (lit ? 1U << 30 : 0);
 
         if (combine_key != combined) {
             batch_counts[2]++;
             combine(s.flags, textured, lit);
             combined = combine_key;
+        }
+        uint32_t atest = (s.flags & pc::BATCH_CUTOUT) ? 1U : 0U;
+
+        if (atest != alpha_tested) {
+            C3D_AlphaTest(atest != 0, GPU_GEQUAL, atest != 0 ? 128 : 0);
+            alpha_tested = atest;
         }
         uint32_t blend_key = s.blend ? 0x10000U | s.src << 8 | s.dst : 0;
 
@@ -1127,7 +1477,7 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             C3D_CullFace(cull ? GPU_CULL_BACK_CCW : GPU_CULL_NONE);
             culled = cull;
         }
-        if (C3D_GetCmdBufUsage() >= CMDBUF_FULL) {
+        if (gpuCmdBufOffset >= cmdbuf_limit) {
             dropped_batches += (uint32_t)(&placed.back() - &p) + 1;
             return;
         }
@@ -1141,19 +1491,189 @@ void draw_batches(Backend &b, const std::vector<Placed> &placed, float separatio
             sa3ds_bound_texture_commands = &texture.commands;
         }
         if (resident_due) {
-            send_resident_uniforms(b, resident_made);
+            send_resident_uniforms(b, resident_made, resident_env_ready);
             resident_due = false;
         }
-        if (lit && env_sent != ((s.flags & pc::BATCH_ENV) != 0)) {
-            env_sent = (s.flags & pc::BATCH_ENV) != 0;
-            send_resident_sel(b, env_sent != 0);
+        if (lit && env_sent != (need_env ? 1 : 0)) {
+            env_sent = need_env ? 1 : 0;
+            send_resident_sel(b, need_env);
         }
+        uint32_t before_draw = gpuCmdBufOffset;
         draw_triangles(packet, packet_ready, p.first, p.count, uniforms_changed);
         sa3ds_bound_texture = nullptr;
         sa3ds_bound_texture_commands = nullptr;
         batch_counts[0]++;
+        /* Burst consecutive world textured draws (both placed and same-world
+         * resident, each with its own self-calibrated command tail so citro3d's
+         * exact texture-status + unit-1 palette words are preserved). */
+        if (!(s.flags & pc::BATCH_SCREEN) && textured && packet_ready &&
+            p.count != 0 && p.count % 3 == 0) {
+            bool &b_ready = lit ? lit_burst_prefix_ready : burst_prefix_ready;
+            uint32_t &b_w1 = lit ? lit_burst_tex_w1 : burst_tex_w1;
+            uint32_t &b_w7 = lit ? lit_burst_tex_w7 : burst_tex_w7;
+            uint32_t &b_tlen = lit ? lit_burst_tail_len : burst_tail_len;
+            uint32_t *b_tail = lit ? lit_burst_tail : burst_tail;
+
+            if (!b_ready && gpuCmdBufOffset >= before_draw + 30 &&
+                gpuCmdBufOffset <= before_draw + 8 + MAX_BURST_TAIL) {
+                uint32_t total = gpuCmdBufOffset - before_draw;
+                uint32_t tlen = total - 8;
+                const uint32_t *prefix = gpuCmdBuf + before_draw;
+                const Texture &cur_tex = b.textures[s.texture - 1];
+
+                if (cur_tex.live && cur_tex.tex.data != nullptr &&
+                    cur_tex.tex.data == cur_tex.commands.data &&
+                    memcmp(prefix, cur_tex.commands.words, sizeof cur_tex.commands.words) == 0 &&
+                    memcmp(prefix + total - 22, packet, 22 * sizeof(uint32_t)) == 0) {
+                    b_w1 = cur_tex.commands.words[1];
+                    b_w7 = cur_tex.commands.words[7];
+                    b_tlen = tlen;
+                    memcpy(b_tail, prefix + 8, tlen * sizeof(uint32_t));
+                    b_ready = true;
+                }
+            }
+            if (b_ready && idx + 1 < placed.size() &&
+                gpuCmdBufOffset >= 22 &&
+                memcmp(gpuCmdBuf + gpuCmdBufOffset - 22, packet, 22 * sizeof(uint32_t)) == 0) {
+                constexpr uint32_t STATE_FLAGS_MASK =
+                    pc::BATCH_RESIDENT | pc::BATCH_SCREEN | pc::BATCH_DECAL |
+                    pc::BATCH_OPAQUE | pc::BATCH_ENV | pc::BATCH_WHITE |
+                    pc::BATCH_CUTOUT;
+                const uint32_t burst_words = 8 + b_tlen;
+                const uint32_t draw_off = b_tlen - 22;
+                const uint32_t count_off = burst_words - 16;
+                const uint32_t first_off = burst_words - 14;
+                uint32_t last_first = p.first;
+                uint32_t last_count = p.count;
+                uint32_t cur_reserved = s.reserved;
+                uint32_t burst_draws = 0;
+                uint32_t burst_binds = 0;
+                struct Words8 {
+                    uint32_t w[8];
+                };
+                struct Words22 {
+                    uint32_t w[22];
+                };
+                struct Words28 {
+                    uint32_t w[28];
+                };
+
+                while (idx + 1 < placed.size()) {
+                    const Placed &np = placed[idx + 1];
+                    const pc::State &ns = np.batch->state;
+
+                    if (((ns.flags ^ s.flags) & STATE_FLAGS_MASK) != 0 ||
+                        ns.texture == 0 || ns.texture > b.textures.size() ||
+                        ns.blend != s.blend || ns.src != s.src || ns.dst != s.dst ||
+                        ns.depth != s.depth || ns.depth_write != s.depth_write ||
+                        ns.cull != s.cull || np.count == 0 || np.count % 3 != 0) {
+                        break;
+                    }
+                    const bool world_changed = lit && ns.reserved != cur_reserved;
+                    const bool tex_same = (ns.texture == bound && ns.sample == sampled);
+
+                    if (world_changed) {
+                        const uint32_t need_words =
+                            (need_env ? 34U : 26U) + (tex_same ? 22U : burst_words);
+
+                        if (gpuCmdBufOffset + need_words >= cmdbuf_limit) {
+                            break;
+                        }
+                        if (!resident_rows(b, b.scene.resident_world(ns.reserved),
+                                           b.scene.resident_light(ns.reserved),
+                                           resident_made, need_env)) {
+                            break;
+                        }
+                        send_resident_uniforms(b, resident_made, need_env);
+                        cur_reserved = ns.reserved;
+                        placed_world = 2 + (int)cur_reserved;
+                        resident_env_ready = need_env;
+                    }
+                    if (tex_same) {
+                        if (!world_changed &&
+                            np.first == last_first + last_count &&
+                            last_count <= 65535U - np.count && np.count <= 65535U) {
+                            gpuCmdBuf[gpuCmdBufOffset - 16] += np.count;
+                            last_count += np.count;
+                            idx++;
+                            continue;
+                        }
+                        if (gpuCmdBufOffset + 22 >= cmdbuf_limit) {
+                            break;
+                        }
+                        uint32_t *dst = gpuCmdBuf + gpuCmdBufOffset;
+                        *reinterpret_cast<Words22 *>(dst) =
+                            *reinterpret_cast<const Words22 *>(b_tail + draw_off);
+                        dst[6] = np.count;
+                        dst[8] = np.first;
+                        gpuCmdBufOffset += 22;
+                        last_first = np.first;
+                        last_count = np.count;
+                        burst_draws++;
+                        idx++;
+                        continue;
+                    }
+                    if (gpuCmdBufOffset + burst_words >= cmdbuf_limit) {
+                        break;
+                    }
+                    Texture &nt = b.textures[ns.texture - 1];
+
+                    if (!nt.burst_ok) {
+                        if (!nt.live || nt.tex.data == nullptr ||
+                            nt.tex.data != nt.commands.data ||
+                            nt.commands.words[0] != nt.tex.border ||
+                            nt.commands.words[2] != nt.tex.dim ||
+                            nt.commands.words[4] != nt.tex.lodParam) {
+                            break;
+                        }
+                        nt.burst_ok = 1;
+                    }
+                    if (nt.commands.words[1] != b_w1 || nt.commands.words[7] != b_w7) {
+                        break;
+                    }
+                    if (ns.sample != nt.last_sample) {
+                        GPU_TEXTURE_FILTER_PARAM nfilter =
+                            (ns.sample & pc::SAMPLE_FILTER) == SA_FILTER_POINT ? GPU_NEAREST
+                                                                               : GPU_LINEAR;
+                        C3D_TexSetFilter(&nt.tex, nfilter, nfilter);
+                        C3D_TexSetWrap(&nt.tex,
+                                       wrap(ns.sample, pc::SAMPLE_CLAMP_U, pc::SAMPLE_FLIP_U),
+                                       wrap(ns.sample, pc::SAMPLE_CLAMP_V, pc::SAMPLE_FLIP_V));
+                        nt.commands.words[3] = nt.tex.param;
+                        nt.last_sample = ns.sample;
+                    }
+                    uint32_t *dst = gpuCmdBuf + gpuCmdBufOffset;
+                    *reinterpret_cast<Words8 *>(dst) =
+                        *reinterpret_cast<const Words8 *>(nt.commands.words);
+                    if (b_tlen == 28) {
+                        *reinterpret_cast<Words28 *>(dst + 8) =
+                            *reinterpret_cast<const Words28 *>(b_tail);
+                    } else {
+                        memcpy(dst + 8, b_tail, b_tlen * sizeof(uint32_t));
+                    }
+                    dst[count_off] = np.count;
+                    dst[first_off] = np.first;
+                    gpuCmdBufOffset += burst_words;
+                    bound = ns.texture;
+                    sampled = ns.sample;
+                    last_first = np.first;
+                    last_count = np.count;
+                    burst_draws++;
+                    burst_binds++;
+                    idx++;
+                }
+                if (burst_binds != 0) {
+                    C3D_TexBind(0, &b.textures[bound - 1].tex);
+                    batch_counts[1] += burst_binds;
+                }
+                batch_counts[0] += burst_draws;
+            }
+        }
     }
     /* the next caller draws placed corners under the plain shader */
+    if (alpha_tested == 1U) {
+        C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    }
     if (lit_bound) {
         C3D_BindProgram(&b.program);
         C3D_SetAttrInfo(&b.attributes);
@@ -1187,6 +1707,745 @@ uint32_t backdrop(Backend &b, uint32_t at)
         c.color = j ? BACKDROP_BOTTOM : BACKDROP_TOP;
     }
     return at + 6;
+}
+
+/* the first pad's VMU, on the bottom screen where the HUD stays on top: the
+ * last picture the game wrote (engine/native/lcd.c), from the game's thread
+ * into one of two buffers, which the drawing reads whole */
+constexpr int VMU_W = 48, VMU_H = 32, VMU_BYTES = VMU_W * VMU_H / 8;
+/* Packed RGBA. Approximate the reflective LCD in daylight. */
+constexpr uint32_t VMU_SHELL = 0xffd5dcde;
+constexpr uint32_t VMU_GROUND = 0xffb6c7a8;
+constexpr uint32_t VMU_INK = 0xff452638;
+/* Presentation only. The VMU's original 1-bit image stays intact. */
+constexpr const char *VMU_PREF = "sdmc:/sa3ds/vmu-display.txt";
+std::atomic<bool> vmu_digital{false};
+
+void toggle_vmu_display()
+{
+    bool digital = !vmu_digital.load();
+
+    vmu_digital.store(digital);
+    if (FILE *file = fopen(VMU_PREF, "wb")) {
+        int written = fputs(digital ? "digital" : "lcd", file);
+
+        if (fclose(file) == 0 && written >= 0) {
+            return;
+        }
+    }
+    fprintf(stderr, "sa3ds: VMU display changed for this session only\n");
+}
+
+uint8_t vmu_pictures[2][VMU_BYTES];
+volatile int vmu_latest = -1;
+
+extern "C" void sa3ds_vmu_show(const uint8_t *bitmap)
+{
+    int next = vmu_latest == 0 ? 1 : 0;
+
+    memcpy(vmu_pictures[next], bitmap, VMU_BYTES);
+    __sync_synchronize();
+    vmu_latest = next;
+}
+
+/* whether the game has a VMU screen to show (front.c set the hook) */
+extern "C" void (*native_vmu_show)(const uint8_t *bitmap);
+bool native_vmu_show_on()
+{
+    return native_vmu_show != nullptr;
+}
+
+/* a rectangle of the bottom screen, as six corners onto out: x and y its
+ * pixels from the top left, u and v its texture's from the top left */
+void bottom_quad(std::vector<Corner> &out, float x0, float y0, float x1, float y1,
+                 uint32_t color, float u0 = 0.0F, float v0 = 0.0F, float u1 = 0.0F,
+                 float v1 = 0.0F)
+{
+    static const int order[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+
+    for (int k = 0; k < 6; k++) {
+        Corner c;
+        bool right = order[k][0] != 0, lower = order[k][1] != 0;
+        float x = right ? x1 : x0, y = lower ? y1 : y0;
+
+        c.at[0] = 1.0F - y / (BOTTOM_H / 2.0F);
+        c.at[1] = 1.0F - x / (BOTTOM_W / 2.0F);
+        c.at[2] = -NEAR;
+        c.at[3] = 1.0F;
+        c.uv[0] = right ? u1 : u0;
+        c.uv[1] = lower ? v1 : v0;
+        c.color = color;
+        out.push_back(c);
+    }
+}
+
+/* the VMU at dot bottom pixels a pixel, its screen's top at top, centred
+ * across: its shell, its screen's ground, and a rectangle for each run of
+ * lit pixels in a row */
+void vmu_rects(std::vector<Corner> &flat, float dot, float top, const uint8_t *picture, bool digital)
+{
+    float left = (BOTTOM_W - VMU_W * dot) / 2.0F;
+    float right = left + VMU_W * dot, bottom = top + VMU_H * dot;
+    float pad = dot * 4.0F;
+
+    /* Keep the LCD at integral scale, with the lip outside the active picture. */
+    auto frame = [&](float margin, float offset, uint32_t color) {
+        bottom_quad(flat, left - margin, top - margin + offset,
+                    right + margin, bottom + margin + offset, color);
+    };
+    frame(pad, 2, 0xff838588);
+    frame(pad, 0, VMU_SHELL);
+    frame(9, 1, 0xffefefee);
+    frame(9, 0, 0xff747170);
+    frame(7, 0, 0xff433e3c);
+    frame(5, 1, digital ? 0xffeeeeee : 0xff899980);
+    frame(4, 2, digital ? 0xffffffff : VMU_GROUND);
+    for (int y = 0; picture && y < VMU_H; y++) {
+        for (int x = 0; x < VMU_W;) {
+            if (!(picture[(y * VMU_W + x) / 8] >> (7 - x % 8) & 1)) {
+                x++;
+                continue;
+            }
+            int run = x;
+
+            while (run < VMU_W && (picture[(y * VMU_W + run) / 8] >> (7 - run % 8) & 1)) {
+                run++;
+            }
+            bottom_quad(flat, left + x * dot, top + y * dot, left + run * dot,
+                        top + (y + 1) * dot, digital ? 0xff000000 : VMU_INK);
+            x = run;
+        }
+    }
+}
+
+/* the garden's menu (garden_view.h): the game's thread hands over its view
+ * of the garden's Chao each frame, through two buffers as the VMU's
+ * pictures. a tap picks the tab and the Chao (sa_input_sample) */
+sa1_garden_view garden_views[2];
+volatile int garden_latest = -1;
+enum { TAB_VMU, TAB_CHAO, TAB_ADVENTURE, TAB_SHOP, TABS };
+volatile int garden_tab = TAB_VMU, garden_pick = 0;
+/* settings.txt's "gardentab N": the tab a garden's menu starts on */
+extern "C" void sa3ds_garden_tab(int tab)
+{
+    garden_tab = tab < 0 ? 0 : tab >= TABS ? TABS - 1 : tab;
+}
+
+extern "C" void sa3ds_garden_publish(const sa1_garden_view *view)
+{
+    int next = garden_latest == 0 ? 1 : 0;
+
+    garden_views[next] = *view;
+    __sync_synchronize();
+    garden_latest = next;
+}
+
+const sa1_garden_view *garden_now()
+{
+    int latest = garden_latest;
+
+    return latest < 0 || garden_views[latest].garden < 0 ? nullptr : &garden_views[latest];
+}
+
+/* the letters' texture: font5x7.h's 64, sixteen to a row of cells 8 texels
+ * square, white where a letter's pixel is and clear elsewhere, in the
+ * PICA200's 8 by 8 tiles. seen in Azahar, bottom_text's v of 1 at a cell
+ * row's top reads the first tiles' first rows */
+constexpr int FONT_TEX_W = 128, FONT_TEX_H = 32;
+C3D_Tex font_tex;
+bool font_made = false;
+
+void make_font()
+{
+    if (font_made || !C3D_TexInit(&font_tex, FONT_TEX_W, FONT_TEX_H, GPU_RGBA8)) {
+        return;
+    }
+    C3D_TexSetFilter(&font_tex, GPU_NEAREST, GPU_NEAREST);
+    uint32_t *texels = static_cast<uint32_t *>(font_tex.data);
+
+    for (int y = 0; y < FONT_TEX_H; y++) {
+        for (int x = 0; x < FONT_TEX_W; x++) {
+            int letter = (y / 8) * 16 + x / 8, gx = x % 8, gy = y % 8;
+            bool on = gx < 5 && gy < 7 && (font5x7[letter][gy] >> (4 - gx) & 1);
+            /* as bottom_text's v takes the cells, from the top: so a sample
+             * at 1 - y / height reads row y of tile row y / 8 */
+            uint32_t tile = (y >> 3) * (FONT_TEX_W >> 3) + (x >> 3);
+            uint32_t morton = (x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2 |
+                              (x & 4) << 2 | (y & 4) << 3;
+
+            texels[tile * 64 + morton] = on ? 0xffffffffU : 0;
+        }
+    }
+    C3D_TexFlush(&font_tex);
+    font_made = true;
+}
+
+/* text at x, y (its top left), each letter scale bottom pixels a pixel and
+ * 6 scale apart. lower case shows as upper, and a letter past the font as
+ * a space. it returns the x after the last */
+float bottom_text(std::vector<Corner> &text, float x, float y, int scale, uint32_t color,
+                  const char *s)
+{
+    /* on whole pixels: a letter half a pixel across samples its texels at
+     * their edges, and the nearest takes the neighbour's */
+    x = floorf(x + 0.5F);
+    y = floorf(y + 0.5F);
+    for (; *s; s++, x += 6.0F * scale) {
+        int c = (unsigned char)*s;
+
+        c = c >= 'a' && c <= 'z' ? c - 32 : c;
+        if (c <= 32 || c > 95) {
+            continue;
+        }
+        int letter = c - 32, cx = letter % 16, cy = letter / 16;
+        float u0 = cx * 8.0F / FONT_TEX_W, u1 = (cx * 8.0F + 5.0F) / FONT_TEX_W;
+        float v0 = 1.0F - cy * 8.0F / FONT_TEX_H, v1 = 1.0F - (cy * 8.0F + 7.0F) / FONT_TEX_H;
+
+        bottom_quad(text, x, y, x + 5.0F * scale, y + 7.0F * scale, color, u0, v0, u1, v1);
+    }
+    return x;
+}
+
+float text_width(const char *s, int scale)
+{
+    return strlen(s) * 6.0F * scale - scale;
+}
+
+/* RGBA bytes, as Corner.color holds them */
+constexpr uint32_t MENU_BAR = 0xff771c06;
+constexpr uint32_t MENU_TAB = 0xff96391a;
+constexpr uint32_t MENU_TAB_ON = 0xff30dfff;
+constexpr uint32_t MENU_WHITE = 0xffffffff;
+constexpr uint32_t MENU_GOLD = 0xff20d0f5;    /* f5 d0 20 */
+constexpr uint32_t MENU_TRACK = 0xff483020;   /* 20 30 48 */
+constexpr uint32_t MENU_GROUND = 0xff581803;
+constexpr float MENU_BAR_H = 28.0F;
+/* the Chao page's arrows, which a tap within takes */
+constexpr float ARROW_Y0 = 34.0F, ARROW_Y1 = 60.0F, ARROW_W = 40.0F;
+
+const char *const chao_type_names[] = {"CHILD", "NORMAL", "SWIM", "FLY", "RUN",
+                                       "POWER", "CHAOS",  "EGG",  "NONE", "PARTNER"};
+
+/* a bar of value out of most, w wide, at x, y */
+void menu_bar(std::vector<Corner> &flat, float x, float y, float w, float h, int value, int most,
+              uint32_t color)
+{
+    float fill = value <= 0 ? 0.0F : value >= most ? w : w * value / most;
+
+    bottom_quad(flat, x, y, x + w, y + h, MENU_TRACK);
+    if (fill > 0.0F) {
+        bottom_quad(flat, x, y, x + fill, y + h, color);
+    }
+}
+
+/* the Chao page: the picked Chao's name between arrows, its type, age and
+ * HP, its four skills of 9999, then its hunger and sleep of 200 and its
+ * strongest feeling */
+void chao_page(std::vector<Corner> &flat, std::vector<Corner> &text, const sa1_garden_view &view)
+{
+    char line[48];
+
+    if (view.count == 0) {
+        const char *none = "NO CHAO HERE";
+
+        bottom_text(text, (BOTTOM_W - text_width(none, 2)) / 2.0F, 110.0F, 2, MENU_WHITE, none);
+        return;
+    }
+    int pick = garden_pick % view.count;
+    const sa1_garden_chao &c = view.chao[pick < 0 ? 0 : pick];
+
+    bottom_quad(flat, 6.0F, ARROW_Y0, 6.0F + ARROW_W, ARROW_Y1, MENU_TAB);
+    bottom_quad(flat, BOTTOM_W - 6.0F - ARROW_W, ARROW_Y0, BOTTOM_W - 6.0F, ARROW_Y1, MENU_TAB);
+    bottom_text(text, 6.0F + (ARROW_W - 10.0F) / 2.0F, 40.0F, 2, MENU_WHITE, "<");
+    bottom_text(text, BOTTOM_W - 6.0F - ARROW_W + (ARROW_W - 10.0F) / 2.0F, 40.0F, 2, MENU_WHITE,
+                ">");
+    const char *name = c.name[0] ? c.name : "(NO NAME)";
+
+    bottom_text(text, (BOTTOM_W - text_width(name, 2)) / 2.0F, 40.0F, 2, MENU_WHITE, name);
+    snprintf(line, sizeof line, "%d/%d", pick + 1, view.count);
+    bottom_text(text, (BOTTOM_W - text_width(line, 1)) / 2.0F, 58.0F, 1, MENU_GOLD, line);
+    snprintf(line, sizeof line, "%s  AGE %ld  HP %u/%u",
+             c.type < sizeof chao_type_names / sizeof *chao_type_names ? chao_type_names[c.type]
+                                                                        : "?",
+             (long)c.age, c.hp, c.hp_max);
+    bottom_text(text, (BOTTOM_W - text_width(line, 1)) / 2.0F, 72.0F, 1, MENU_WHITE, line);
+
+    static const char *const skill_names[4] = {"SWIM", "FLY", "RUN", "POWER"};
+    static const uint32_t skill_colors[4] = {0xffffa040, 0xffff70b0, 0xff60d060, 0xff4060ff};
+
+    for (int i = 0; i < 4; i++) {
+        float y = 90.0F + i * 22.0F;
+
+        bottom_text(text, 12.0F, y, 2, MENU_GOLD, skill_names[i]);
+        menu_bar(flat, 80.0F, y + 1.0F, 160.0F, 12.0F, c.skills[i], 9999, skill_colors[i]);
+        snprintf(line, sizeof line, "%u", c.skills[i]);
+        bottom_text(text, BOTTOM_W - 12.0F - text_width(line, 2), y, 2, MENU_WHITE, line);
+    }
+    static const char *const need_names[2] = {"HUNGER", "SLEEPY"};
+
+    for (int i = 0; i < 2; i++) {
+        float y = 182.0F + i * 16.0F;
+
+        bottom_text(text, 12.0F, y, 1, MENU_GOLD, need_names[i]);
+        menu_bar(flat, 80.0F, y, 160.0F, 7.0F, c.needs[i], 200,
+                 c.needs[i] > 150 ? 0xff3050ff : 0xff40c0c0);
+    }
+    static const char *const feeling_names[4] = {"HAPPY", "ANGRY", "SAD", "SCARED"};
+    int strongest = -1;
+
+    for (int i = 0; i < 4; i++) {
+        if (c.feelings[i] > 50 && (strongest < 0 || c.feelings[i] > c.feelings[strongest])) {
+            strongest = i;
+        }
+    }
+    snprintf(line, sizeof line, "FEELS %s", strongest < 0 ? "CALM" : feeling_names[strongest]);
+    bottom_text(text, 12.0F, 220.0F, 1, MENU_WHITE, line);
+}
+
+/* the VMU's mini-game on the VMU GAME tab: the card's game (Chao Adventure,
+ * as the gardens' VMS station writes it with its Chao) running on vmu.c's
+ * machine. the game's thread runs it in sa_input_sample, where the 3DS's
+ * buttons go to it while it plays, and hands its screen over as the VMU's
+ * pictures. what the game writes goes back to the card as the tab closes */
+enum { VMU_GAME_OFF, VMU_GAME_PLAYING, VMU_GAME_MISSING, VMU_GAME_ENDED, VMU_GAME_RETRY, VMU_GAME_CHANGED };
+struct vmu vmu_machine;
+uint8_t *vmu_flash;
+volatile int vmu_game_state = VMU_GAME_OFF;
+bool vmu_game_dirty;
+uint64_t vmu_game_tick;
+uint8_t vmu_game_screens[2][VMU_BYTES];
+volatile int vmu_game_latest = -1;
+
+const uint8_t *vmu_picture()
+{
+    int latest = vmu_latest;
+
+    return latest < 0 ? nullptr : vmu_pictures[latest];
+}
+
+/* Keep a failed write in the flash buffer. Retry at tab boundaries
+ * and shutdown, never once per frame or after reloading over it. */
+int vmu_game_flush()
+{
+    if (vmu_game_state == VMU_GAME_PLAYING) {
+        vmu_game_dirty |= vmu_written(&vmu_machine) != 0;
+    }
+    if (!vmu_game_dirty) {
+        return 1;
+    }
+    int result = native_card_game_store(vmu_flash);
+
+    if (result == 0) {
+        fprintf(stderr, "engine: the VMU game's save is still pending\n");
+    } else {
+        if (result < 0) {
+            fprintf(stderr, "engine: VMU game changed, keeping the newer card data\n");
+        }
+        vmu_game_dirty = false;
+    }
+    return result;
+}
+
+void vmu_game_stop(int state)
+{
+    int result = vmu_game_flush();
+
+    if (state == VMU_GAME_ENDED && result <= 0) {
+        state = result ? VMU_GAME_CHANGED : VMU_GAME_RETRY;
+    }
+    vmu_game_state = state;
+}
+
+/* a frame of the VMU game where its tab shows in a garden, from keys: it
+ * returns whether the game took the buttons */
+bool vmu_game_frame(u32 keys, const circlePosition &circle, bool shown)
+{
+    if (!shown) {
+        if (vmu_game_state != VMU_GAME_OFF) {
+            vmu_game_stop(VMU_GAME_OFF);
+        }
+        return false;
+    }
+    if (vmu_game_state == VMU_GAME_OFF) {
+        uint32_t bytes;
+
+        if (vmu_flash == nullptr && (vmu_flash = static_cast<uint8_t *>(malloc(VMU_FLASH))) == nullptr) {
+            vmu_game_state = VMU_GAME_MISSING;
+            return false;
+        }
+        int result = vmu_game_flush();
+        if (result <= 0) {
+            vmu_game_state = result ? VMU_GAME_CHANGED : VMU_GAME_RETRY;
+            return false;
+        }
+        bytes = native_card_game(vmu_flash);
+        if (bytes == 0) {
+            vmu_game_state = VMU_GAME_MISSING;
+            return false;
+        }
+        vmu_reset(&vmu_machine, vmu_flash, bytes);
+        vmu_game_tick = svcGetSystemTick();
+        vmu_game_state = VMU_GAME_PLAYING;
+    }
+    if (vmu_game_state != VMU_GAME_PLAYING) {
+        return false;
+    }
+    uint8_t held = 0;
+    bool up = (keys & KEY_DUP) || circle.dy > 60, down = (keys & KEY_DDOWN) || circle.dy < -60;
+    bool left = (keys & KEY_DLEFT) || circle.dx < -60, right = (keys & KEY_DRIGHT) || circle.dx > 60;
+
+    held |= up ? VMU_UP : 0;
+    held |= down ? VMU_DOWN : 0;
+    held |= left ? VMU_LEFT : 0;
+    held |= right ? VMU_RIGHT : 0;
+    held |= keys & KEY_A ? VMU_A : 0;
+    held |= keys & KEY_B ? VMU_B : 0;
+    held |= keys & KEY_SELECT ? VMU_MODE : 0;
+    vmu_buttons(&vmu_machine, held);
+    uint64_t now = svcGetSystemTick();
+    double seconds = (double)(now - vmu_game_tick) / SYSCLOCK_ARM11;
+
+    vmu_game_tick = now;
+    vmu_run(&vmu_machine, seconds > 0.1 ? 0.1 : seconds);
+    vmu_game_dirty |= vmu_written(&vmu_machine) != 0;
+    int next = vmu_game_latest == 0 ? 1 : 0;
+
+    vmu_screen(&vmu_machine, vmu_game_screens[next]);
+    __sync_synchronize();
+    vmu_game_latest = next;
+    if (vmu_machine.quit) {
+        vmu_game_stop(VMU_GAME_ENDED);
+    }
+    return true;
+}
+
+void vmu_panel(std::vector<Corner> &flat, std::vector<Corner> &text, float dot, float top,
+               const uint8_t *picture)
+{
+    bool digital = vmu_digital.load();
+    const char *label = digital ? "DIGITAL   TAP SCREEN FOR LCD" : "LCD   TAP SCREEN FOR DIGITAL";
+
+    vmu_rects(flat, dot, top, picture, digital);
+    bottom_text(text, (BOTTOM_W - text_width(label, 1)) / 2.0F, 222, 1, MENU_WHITE, label);
+}
+
+void vmu_game_page(std::vector<Corner> &flat, std::vector<Corner> &text)
+{
+    int state = vmu_game_state;
+
+    if (state == VMU_GAME_PLAYING) {
+        int latest = vmu_game_latest;
+        static const char *hint = "D-PAD, A, B   SELECT: MODE";
+
+        vmu_panel(flat, text, 4.0F, MENU_BAR_H + 30.0F, latest < 0 ? nullptr : vmu_game_screens[latest]);
+        bottom_text(text, (BOTTOM_W - text_width(hint, 1)) / 2.0F, 208.0F, 1, VMU_SHELL, hint);
+        return;
+    }
+    if (state == VMU_GAME_RETRY || state == VMU_GAME_CHANGED) {
+        const char *message = state == VMU_GAME_RETRY ? "SAVE FAILED. REOPEN TAB TO RETRY."
+                                                      : "GAME CHANGED. KEPT NEWER SAVE.";
+        bottom_text(text, (BOTTOM_W - text_width(message, 1)) / 2.0F, 115.0F, 1, MENU_WHITE, message);
+        return;
+    }
+    static const char *const missing[] = {"CHAO ADVENTURE", "", "NO VMU GAME ON THE CARD.",
+                                          "PUT A CHAO IN THE VMS", "STATION TO SEND IT TO", "THE VMU, THEN COME BACK."};
+    static const char *const ended[] = {"CHAO ADVENTURE", "", "THE VMU GAME ENDED.",
+                                        "OPEN THIS TAB AGAIN", "TO PLAY ON."};
+    static const char *const loading[] = {"CHAO ADVENTURE", "", "STARTING..."};
+    const char *const *lines = state == VMU_GAME_MISSING ? missing : state == VMU_GAME_ENDED ? ended : loading;
+    size_t count = state == VMU_GAME_MISSING ? sizeof missing / sizeof *missing
+                 : state == VMU_GAME_ENDED ? sizeof ended / sizeof *ended : sizeof loading / sizeof *loading;
+
+    for (size_t i = 0; i < count; i++) {
+        int scale = i == 0 ? 2 : 1;
+
+        bottom_text(text, (BOTTOM_W - text_width(lines[i], scale)) / 2.0F, 60.0F + i * 18.0F, scale,
+                    i == 0 ? MENU_GOLD : MENU_WHITE, lines[i]);
+    }
+}
+
+/* the bottom screen in a garden: a bar of three tabs, and under it the VMU,
+ * the Chao page or the adventure's. Elsewhere show the touch controls. */
+// Wallet is separate from the Dreamcast card. Alternate slots so a failed
+// write cannot destroy the last successful balance.
+static std::atomic<int> balance{0}, selected{-1}, feedback{0};
+static int request = -1;
+static bool shopOpen;
+static std::atomic<bool> nearby{false};
+static unsigned serial;
+static const char *const wallets[] = {"sdmc:/sa3ds/rings0.dat", "sdmc:/sa3ds/rings1.dat"};
+struct Wallet { unsigned version, rings, check; };
+static void market_load()
+{
+    for (int i=0; i<2; ++i) {
+        if (FILE *file = fopen(wallets[i], "rb")) {
+            Wallet w;
+            if (fread(&w,sizeof w,1,file)==1 && w.rings<=999999 && w.version>serial &&
+                (w.version&1)==unsigned(i) && w.check==(0x52494e47U ^ w.version ^ w.rings)) {
+                serial=w.version;
+                balance.store(w.rings);
+            }
+            fclose(file);
+        }
+    }
+}
+static bool deposit(int change)
+{
+    int next = balance.load()+change;
+    if (next<0 || next>999999) return false;
+    Wallet w = {serial+1, unsigned(next), 0};
+    w.check=0x52494e47U ^ w.version ^ w.rings;
+    FILE *file=fopen(wallets[w.version&1],"wb");
+    if (!file) return false;
+    bool ok=fwrite(&w,sizeof w,1,file)==1;
+    if (fclose(file)!=0 || !ok) return false;
+    serial=w.version;
+    balance.store(next);
+    return true;
+}
+extern "C" void market_credit(int rings)
+{
+    if (rings>0 && !deposit(rings)) fprintf(stderr,"Market: could not bank rings\n");
+}
+static std::atomic<bool> buying{false};
+static std::atomic<int> cursor{0};
+static int speech;
+extern "C" void market_result(int code)
+{
+    feedback.store(code);
+    speech=code;
+}
+static const int prices[] = {10, 20, 100, -5, -100};
+extern "C" int market_pay(int item)
+{
+    if (item<0 || item>4) return 0;
+    if (balance.load()<prices[item]) { market_result(2); return 0; }
+    if (!deposit(-prices[item])) { market_result(5); return 0; }
+    market_result(item==3 ? 6 : 1);
+    return 1;
+}
+static void market_reset()
+{
+    cursor=0;
+    buying=false;
+    selected=-1;
+    feedback=0;
+    request=-1;
+}
+static bool canSell;
+extern "C" int market_poll(int nearShop, int hasFruit)
+{
+    canSell = hasFruit;
+    nearby.store(nearShop!=0);
+    bool open=nearShop && garden_tab==TAB_SHOP;
+    int result = open && shopOpen ? request : -1;
+    if (!open || !shopOpen) {
+        market_reset();
+        speech=open ? 7 : 0;
+    }
+    request=-1;
+    shopOpen=open;
+    return result;
+}
+extern "C" int market_speech()
+{
+    int code=speech;
+    speech=0;
+    return code;
+}
+static void market_choose(int row)
+{
+    if (!nearby || row<0 || row>2 || selected>=0) return;
+    cursor=row;
+    feedback=0;
+    if (buying) {
+        selected=row;
+        speech=8+row;
+    } else if (row==0) {
+        buying=true;
+        speech=11;
+    } else if (row==1) {
+        if (!canSell) { market_result(4); return; }
+        selected=3;
+        speech=12;
+    } else {
+        garden_tab=TAB_VMU;
+        speech=13;
+    }
+}
+static void market_back()
+{
+    if (selected>=0) { selected=-1; speech=14; }
+    else if (buying) { market_reset(); speech=15; }
+    else { garden_tab=TAB_VMU; speech=13; }
+}
+static void market_confirm()
+{
+    if (nearby && selected>=0) {
+        request=selected;
+        selected=-1;
+    }
+}
+static void shop_tap(int x,int y)
+{
+    if (!nearby) return;
+    if (selected>=0) {
+        if (y>=192 && y<=234 && x>=12 && x<308) {
+            if (x<160) market_back(); else market_confirm();
+        }
+    } else if (x>=12 && x<308 && y>=66 && y<186)
+        market_choose((y-66)/40);
+    else if (y>=192 && y<=234) market_back();
+}
+static void shop_page(std::vector<Corner> &flat, std::vector<Corner> &text)
+{
+    const char *const items[]={"GARDEN FRUIT","SPECIAL FRUIT","CHAO EGG","HELD FRUIT"};
+    const char *const menu[]={"BUY ITEM(S)","SELL ITEM(S)","LEAVE STORE"};
+    const char *const replies[]={"WHAT CAN I DO FOR YOU?","THANKS!","YOU NEED MORE RINGS.",
+        "YOU HAVE TOO MANY ITEMS IN THE GARDEN.","YOU DON'T HAVE ANYTHING TO SELL.",
+        "CHECK SD CARD OR WALLET LIMIT","THANKS!"};
+    char buf[48];
+    int pick=selected.load();
+    bottom_text(text,14,40,2,MENU_WHITE,"BLACK MARKET");
+    snprintf(buf,sizeof buf,"%d RINGS",balance.load());
+    bottom_text(text,306-text_width(buf,1),45,1,MENU_GOLD,buf);
+    if(pick>=0) {
+        bottom_quad(flat,12,75,308,174,0xff96391a);
+        bottom_text(text,28,90,2,MENU_WHITE,items[pick]);
+        snprintf(buf,sizeof buf,pick==3?"I WILL BUY IT FOR %d RINGS.":"IT WILL COST %d RINGS.",
+                 pick==3?-prices[pick]:prices[pick]);
+        bottom_text(text,28,122,1,MENU_GOLD,buf);
+        bottom_text(text,28,146,1,MENU_WHITE,pick==3?"DO YOU WANT TO SELL THAT ITEM?":"DO YOU WANT TO BUY IT?");
+        bottom_quad(flat,12,192,156,234,0xff923c22);
+        bottom_quad(flat,164,192,308,234,MENU_GOLD);
+        bottom_text(text,31,206,2,MENU_WHITE,"B CANCEL");
+        bottom_text(text,202,206,2,0xff461502,pick==3?"A SELL":"A BUY");
+        return;
+    }
+    for(int i=0;i<3;i++) {
+        int y=66+i*40;
+        bottom_quad(flat,12,y,308,y+36,i==cursor ? MENU_GOLD : 0xff96391a);
+        uint32_t c=i==cursor ? 0xff461502 : MENU_WHITE;
+        bottom_text(text,24,y+11,2,c,buying ? items[i] : menu[i]);
+        if (buying) {
+            snprintf(buf,sizeof buf,"%d",prices[i]);
+            bottom_text(text,296-text_width(buf,2),y+11,2,c,buf);
+        }
+    }
+    const char *msg=!nearby ? "VISIT THE CHAO BY THE ENTRANCE" :
+        buying && !feedback ? "THERE ARE A LOT OF GOOD ITEMS!" : replies[feedback.load()];
+    bottom_text(text,(320-text_width(msg,1))/2,195,1,MENU_WHITE,msg);
+    bottom_text(text,70,218,1,MENU_GOLD,"D-PAD MOVE   A SELECT   B BACK");
+}
+void bottom_menu(std::vector<Corner> &flat, std::vector<Corner> &text)
+{
+    const sa1_garden_view *view = garden_now();
+
+    if (view == nullptr) {
+        // A quiet surface for swiping. No VMU or garden buttons in stages.
+        constexpr uint32_t navy = 0xff690f02, blue = 0xffa43408;
+        constexpr uint32_t cyan = 0xffffcf61;
+        bottom_quad(flat, 0, 0, 320, 240, navy);
+        if (!orbit.enabled) return;
+        auto label = [&](const char *str, int y, int scale, uint32_t color) {
+            bottom_text(text, (320-text_width(str, scale))/2.0F, y, scale, color, str);
+        };
+        // Swept blue bands and a gold underline echo the title menu.
+        for (int i=0; i<16; ++i)
+            bottom_quad(flat,0,i*15,320,i*15+15,0xffdc530e - i*0x00070200);
+        for (int i=0; i<6; ++i) {
+            int x=5*i;
+            bottom_quad(flat,48+x,8+i*5,282-x,13+i*5,navy);
+        }
+        bottom_quad(flat,96,36,224,38,MENU_GOLD);
+        bottom_text(text,125,17,2,navy,"CAMERA");
+        label("CAMERA", 15, 2, MENU_WHITE);
+        bottom_quad(flat,14,49,306,170,MENU_WHITE);
+        bottom_quad(flat,16,51,304,168,blue);
+        for (int i=0; i<4; ++i) {
+            bottom_quad(flat,20,55+i*3,42-i*5,57+i*3,cyan);
+            bottom_quad(flat,278+i*5,162-i*3,300,164-i*3,cyan);
+        }
+        for (int side : {-1, 1}) {
+            for (int i = 0; i < 6; ++i) {
+                int x = 159 + side * (58 - 2*i);
+                int y = 107 + side * (46 - 2*i);
+                for (int d : {-1, 1}) {
+                    bottom_quad(flat, x, 107+d*2*i, x+2, 109+d*2*i, cyan);
+                    bottom_quad(flat, 159+d*2*i, y, 161+d*2*i, y+2, cyan);
+                }
+            }
+        }
+        bottom_text(text,132,103,2,navy,"SWIPE");
+        label("SWIPE", 101, 2, MENU_WHITE);
+        bottom_quad(flat,0,181,320,228,navy);
+        bottom_quad(flat,0,181,320,183,MENU_GOLD);
+        label("L + SWIPE UP / DOWN   ZOOM", 189, 1, MENU_GOLD);
+        label("DOUBLE TAP   RECENTER", 211, 1, MENU_WHITE);
+        return;
+    }
+    static const char *const tab_names[TABS] = {"VMU", "CHAO", "GAME", "SHOP"};
+    int tab = garden_tab;
+    float width = (float)BOTTOM_W / TABS;
+
+    bottom_quad(flat, 0.0F, 0.0F, BOTTOM_W, BOTTOM_H, MENU_GROUND);
+    bottom_quad(flat, 0.0F, 0.0F, BOTTOM_W, MENU_BAR_H, MENU_BAR);
+    for (int i = 0; i < TABS; i++) {
+        float x0 = i * width + 2.0F, x1 = (i + 1) * width - 2.0F;
+
+        bottom_quad(flat, x0, 2.0F, x1, MENU_BAR_H - 2.0F, i == tab ? MENU_TAB_ON : MENU_TAB);
+        bottom_text(text, (x0 + x1 - text_width(tab_names[i], 2)) / 2.0F, 7.0F, 2,
+                    i == tab ? VMU_INK : VMU_SHELL, tab_names[i]);
+    }
+    if (tab == TAB_VMU) {
+        vmu_panel(flat, text, 4.0F, MENU_BAR_H + 36.0F, vmu_picture());
+    } else if (tab == TAB_CHAO) {
+        chao_page(flat, text, *view);
+    } else if (tab == TAB_SHOP) {
+        shop_page(flat, text);
+    } else {
+        vmu_game_page(flat, text);
+    }
+}
+
+/* a tap on the bottom screen, at its pixels from the top left: in a garden,
+ * on a tab, or on the Chao page's arrows */
+void bottom_tap(int x, int y)
+{
+    const sa1_garden_view *view = garden_now();
+
+    if (!view || sa3ds_hud_bottom || !native_vmu_show_on()) {
+        return;
+    }
+    if (garden_tab == TAB_VMU ||
+        (garden_tab == TAB_ADVENTURE && vmu_game_state == VMU_GAME_PLAYING)) {
+        int half = VMU_W * 2 + 16;
+        int first = garden_tab == TAB_VMU ? 48 : 42;
+
+        if (x >= BOTTOM_W / 2 - half && x < BOTTOM_W / 2 + half && y >= first && y < 236) {
+            toggle_vmu_display();
+            return;
+        }
+    }
+    if (y < MENU_BAR_H) {
+        int tab = x * TABS / BOTTOM_W;
+        selected.store(-1);
+        request = -1;
+
+        garden_tab = tab < 0 ? 0 : tab >= TABS ? TABS - 1 : tab;
+        return;
+    }
+    if (garden_tab == TAB_SHOP) { shop_tap(x,y); return; }
+    if (garden_tab == TAB_CHAO && view->count > 0 && y >= ARROW_Y0 - 6.0F &&
+        y <= ARROW_Y1 + 6.0F) {
+        int count = view->count;
+
+        if (x < 6 + ARROW_W + 10) {
+            garden_pick = (garden_pick % count + count - 1) % count;
+        } else if (x > BOTTOM_W - 6 - ARROW_W - 10) {
+            garden_pick = (garden_pick % count + 1) % count;
+        }
+    }
 }
 
 void draw_backdrop(Backend &b, uint32_t first)
@@ -1229,12 +2488,7 @@ void render(Backend &b)
     sa3ds_ticks_begin += sa3ds_profile_tick() - begin_at;
     uint64_t part_at = sa3ds_profile_tick();
     /* the GPU has drawn the last picture, so what it read may go */
-    for (uint32_t index : b.dying_textures) {
-        C3D_TexDelete(&b.textures[index - 1].tex);
-        b.textures[index - 1].live = false;
-        b.free_textures.push_back(index);
-    }
-    b.dying_textures.clear();
+    flush_dying_textures(b, false);
     /* each corner, placed once for both eyes. in play, the HUD's counters
      * go to the bottom screen instead */
     uint32_t sent = 0;
@@ -1262,47 +2516,68 @@ void render(Backend &b)
      * stay where they stand, and end a run. settings.txt's "batchsort 1"
      * turns it on; by default the batches keep the scene's order */
     static std::vector<const pc::Batch *> order;
-    size_t run = 0;
-    /* only batches that write depth, where depth decides what covers: one
-     * that writes none, a decal and an offset surface lean on the draws'
-     * order, and keep it */
+    static std::vector<const pc::Batch *> tail;
+    /* Group all depth-writing non-decal opaque world batches ahead of
+     * opaque decals/non-depth-write/screen batches so decals sprinkled through
+     * a stage (Twinkle Park, Mystic Ruins, Station Square) no longer fragment
+     * the opaque pass and thrash lit/placed shaders and combiners. */
     auto sortable = [](const pc::Batch &batch) {
-        return (batch.state.flags & (pc::BATCH_SCREEN | pc::BATCH_DECAL | pc::BATCH_OFFSET)) == 0 &&
+        return (batch.state.flags & (pc::BATCH_SCREEN | pc::BATCH_DECAL)) == 0 &&
                (batch.state.flags & pc::BATCH_OPAQUE) != 0 && !batch.state.blend &&
                batch.state.depth_write;
     };
-    auto end_run = [&]() {
-        std::stable_sort(order.begin() + run, order.end(),
-                         [](const pc::Batch *x, const pc::Batch *y) {
-                             /* the resident draws together, under one shader */
-                             uint32_t rx = x->state.flags & pc::BATCH_RESIDENT;
-                             uint32_t ry = y->state.flags & pc::BATCH_RESIDENT;
+    auto sort_opaque = [](std::vector<const pc::Batch *> &vec) {
+        if (vec.size() > 1) {
+            std::sort(vec.begin(), vec.end(),
+                      [](const pc::Batch *x, const pc::Batch *y) {
+                          uint32_t rx = x->state.flags & pc::BATCH_RESIDENT;
+                          uint32_t ry = y->state.flags & pc::BATCH_RESIDENT;
 
-                             if (rx != ry) {
-                                 return rx > ry;
-                             }
-                             if (x->state.texture != y->state.texture) {
-                                 return x->state.texture < y->state.texture;
-                             }
-                             return memcmp(&x->state, &y->state, sizeof x->state) < 0;
-                         });
-        run = order.size();
+                          if (rx != ry) {
+                              return rx > ry;
+                          }
+                          if (rx != 0 && x->state.reserved != y->state.reserved) {
+                              return x->state.reserved < y->state.reserved;
+                          }
+                          uint32_t cx = x->state.flags & (pc::BATCH_CUTOUT | pc::BATCH_WHITE);
+                          uint32_t cy = y->state.flags & (pc::BATCH_CUTOUT | pc::BATCH_WHITE);
+
+                          if (cx != cy) {
+                              return cx < cy;
+                          }
+                          if (x->state.texture != y->state.texture) {
+                              return x->state.texture < y->state.texture;
+                          }
+                          if (x->state.flags != y->state.flags) {
+                              return x->state.flags < y->state.flags;
+                          }
+                          if (x->state.cull != y->state.cull) {
+                              return x->state.cull < y->state.cull;
+                          }
+                          return x->state.sample < y->state.sample;
+                      });
+        }
     };
 
     order.clear();
-    for (const pc::Batch &batch : batches) {
-        if (!sa3ds_batch_sort || !sortable(batch)) {
-            end_run();
+    tail.clear();
+    const bool do_batch_sort = batches.size() > 1;
+    if (do_batch_sort) {
+        order.reserve(batches.size());
+        for (const pc::Batch &batch : batches) {
+            if (sortable(batch)) {
+                order.push_back(&batch);
+            } else {
+                tail.push_back(&batch);
+            }
         }
-        order.push_back(&batch);
-        if (!sa3ds_batch_sort || !sortable(batch)) {
-            run = order.size();
-        }
+        sort_opaque(order);
+        order.insert(order.end(), tail.begin(), tail.end());
     }
-    end_run();
     b.geometry_dropped_batches = 0;
-    for (auto at = order.cbegin(); at != order.cend(); ++at) {
-        const pc::Batch &batch = **at;
+    const size_t batch_total = do_batch_sort ? order.size() : batches.size();
+    for (size_t bi = 0; bi < batch_total; bi++) {
+        const pc::Batch &batch = do_batch_sort ? *order[bi] : batches[bi];
         bool screen = (batch.state.flags & pc::BATCH_SCREEN) != 0;
 
         if (batch.state.flags & pc::BATCH_RESIDENT) {
@@ -1311,12 +2586,12 @@ void render(Backend &b)
         }
         if (sent + batch.count > most_corners) {
             /* The entire suffix is skipped, including any resident or HUD batches. */
-            b.geometry_dropped_batches = static_cast<uint32_t>(order.cend() - at);
+            b.geometry_dropped_batches = static_cast<uint32_t>(batch_total - bi);
             geometry_overflow_batches.fetch_add(b.geometry_dropped_batches, std::memory_order_relaxed);
             geometry_overflow_pictures.fetch_add(1, std::memory_order_relaxed);
             break;
         }
-        if (screen && play && (batch.state.flags & pc::BATCH_SPRITE_2D)) {
+        if (screen && play && sa3ds_hud_bottom && (batch.state.flags & pc::BATCH_SPRITE_2D)) {
             /* the HUD's, to the bottom screen: each triangle keeps the
              * corner of the picture its middle lies nearest */
             for (uint32_t i = 0; i + 2 < batch.count; i += 3) {
@@ -1331,7 +2606,32 @@ void render(Backend &b)
             guard(&b.corners[sent], batch.count / 3 * 3, screen_safe);
             under.push_back(Placed{&batch, sent, batch.count / 3 * 3});
         } else {
-            if (screen) {
+            if (screen && play && (batch.state.flags & pc::BATCH_SPRITE_2D)) {
+                /* the HUD on the top screen: each triangle drawn toward its
+                 * anchor, which its middle's third of the picture gives */
+                const float scale = sa3ds_hud_scale / 100.0F;
+                uint32_t whole = batch.count / 3 * 3;
+
+                for (uint32_t i = 0; i < whole; i += 3) {
+                    const pc::Vertex *tri = &vertices[batch.first + i];
+                    float x = (tri[0].at[0] + tri[1].at[0] + tri[2].at[0]) / 3.0F;
+                    float y = (tri[0].at[1] + tri[1].at[1] + tri[2].at[1]) / 3.0F;
+                    float ax = x < 640.0F / 3.0F ? 0.0F : x > 1280.0F / 3.0F ? 640.0F : 320.0F;
+                    float ay = y < 480.0F / 3.0F ? 0.0F : y > 960.0F / 3.0F ? 480.0F : 240.0F;
+
+                    for (uint32_t k = 0; k < 3; k++) {
+                        pc::Vertex v = tri[k];
+
+                        v.at[0] = ax + (v.at[0] - ax) * scale;
+                        v.at[1] = ay + (v.at[1] - ay) * scale;
+                        place(v, true, u.view, b.lens, b.camera, b.corners[sent + i + k]);
+                    }
+                }
+                for (uint32_t i = whole; i < batch.count; i++) {
+                    place(vertices[batch.first + i], true, u.view, b.lens, b.camera,
+                          b.corners[sent + i]);
+                }
+            } else if (screen) {
                 for (uint32_t i = 0; i < batch.count; i++) {
                     place(vertices[batch.first + i], true, u.view, b.lens, b.camera,
                           b.corners[sent + i]);
@@ -1366,7 +2666,7 @@ void render(Backend &b)
             if (!top.empty() && top.back().first + top.back().count == sent &&
                 batch.count % 3 == 0 && !screen &&
                 !(top.back().batch->state.flags & (pc::BATCH_RESIDENT | pc::BATCH_SCREEN)) &&
-                memcmp(&top.back().batch->state, &batch.state, sizeof batch.state) == 0) {
+                same_state_words(top.back().batch->state, batch.state)) {
                 top.back().count += batch.count;
                 merged_batches++;
             } else {
@@ -1375,18 +2675,222 @@ void render(Backend &b)
         }
         sent += batch.count;
     }
+    /* Direct zero-copy blend placement: read sorted blend_list() triangles
+     * straight into b.corners in one pass without intermediate vertices_ copy. */
+    static std::vector<pc::Batch> blend_batches;
+    const auto &blends = b.scene.blend_list();
+    const auto &bverts = b.scene.blend_verts();
+    const auto &bfverts = b.scene.blend_frame_verts();
+    const auto &bstates = b.scene.blend_states();
+    const auto &bkeys = b.scene.blend_keys();
+
+    blend_batches.clear();
+    if (b.geometry_dropped_batches == 0 && !bkeys.empty()) {
+        blend_batches.reserve(bkeys.size());
+        const float cx = b.camera[0], cy = b.camera[1], cz = b.camera[2];
+        const float hud_scale = sa3ds_hud_scale / 100.0F;
+        const pc::BlendTriangle *bl = blends.data();
+        const pc::BlendVerts *bv = bverts.data();
+        const pc::BlendVerts *bfv = bfverts.data();
+        const pc::State *bs = bstates.data();
+        const uint64_t *bk = bkeys.data();
+        const size_t bn = bkeys.size();
+        uint16_t top_bstate = UINT16_MAX, under_bstate = UINT16_MAX;
+        uint16_t cached_sidx = UINT16_MAX;
+        uint32_t cached_flags = 0;
+        constexpr uint32_t BOUNDED_BOTH = pc::BATCH_BOUNDED_WORLD | pc::BATCH_BOUNDED_UV;
+        constexpr uint32_t FRAME_BIT = pc::Scene::BLEND_POOL_FRAME_BIT;
+
+        for (size_t bi = 0; bi < bn; bi++) {
+            if (bi + 2 < bn) {
+                const uint32_t np = bl[static_cast<uint32_t>(bk[bi + 2]) & 0x7fffffffU].pool_idx;
+                __builtin_prefetch((np & FRAME_BIT) ? &bfv[np & 0x7fffffffU] : &bv[np], 0, 0);
+            }
+            const pc::BlendTriangle &t = bl[static_cast<uint32_t>(bk[bi]) & 0x7fffffffU];
+            const uint32_t tri_cnt = t.count & 0x7fffU;
+            const uint32_t vert_cnt = tri_cnt * 3U;
+            const pc::BlendVerts *tbase =
+                (t.pool_idx & FRAME_BIT) ? &bfv[t.pool_idx & 0x7fffffffU] : &bv[t.pool_idx];
+            const uint16_t sidx = t.state_idx;
+
+            if (sidx != cached_sidx) {
+                cached_sidx = sidx;
+                cached_flags = bs[sidx].flags;
+            }
+            if (sent + vert_cnt > most_corners) {
+                uint32_t skipped = static_cast<uint32_t>(bn - bi);
+
+                b.geometry_dropped_batches = skipped;
+                geometry_overflow_batches.fetch_add(skipped, std::memory_order_relaxed);
+                geometry_overflow_pictures.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+            Corner *__restrict to = &b.corners[sent];
+
+            if ((cached_flags & pc::BATCH_SCREEN) == 0) {
+                const float one = 1.0F;
+
+                for (uint32_t ti = 0; ti < tri_cnt; ti++) {
+                    const pc::Vertex *tc = tbase[ti].corners;
+                    Corner *__restrict dst = to + ti * 3U;
+                    const pc::Vertex &v0 = tc[0], &v1 = tc[1], &v2 = tc[2];
+
+                    dst[0].at[0] = v0.at[0] - cx;
+                    dst[0].at[1] = v0.at[1] - cy;
+                    dst[0].at[2] = v0.at[2] - cz;
+                    dst[0].at[3] = one;
+                    dst[0].uv[0] = v0.uv[0];
+                    dst[0].uv[1] = v0.uv[1];
+                    dst[0].color = v0.base;
+                    dst[1].at[0] = v1.at[0] - cx;
+                    dst[1].at[1] = v1.at[1] - cy;
+                    dst[1].at[2] = v1.at[2] - cz;
+                    dst[1].at[3] = one;
+                    dst[1].uv[0] = v1.uv[0];
+                    dst[1].uv[1] = v1.uv[1];
+                    dst[1].color = v1.base;
+                    dst[2].at[0] = v2.at[0] - cx;
+                    dst[2].at[1] = v2.at[1] - cy;
+                    dst[2].at[2] = v2.at[2] - cz;
+                    dst[2].at[3] = one;
+                    dst[2].uv[0] = v2.uv[0];
+                    dst[2].uv[1] = v2.uv[1];
+                    dst[2].color = v2.base;
+                }
+                if (!bounded_camera || (cached_flags & BOUNDED_BOTH) != BOUNDED_BOTH) {
+                    bool positions_bounded = bounded_camera && (cached_flags & pc::BATCH_BOUNDED_WORLD);
+                    bool uv_bounded = (cached_flags & pc::BATCH_BOUNDED_UV) != 0;
+
+                    guard(to, vert_cnt, b.ahead, positions_bounded, uv_bounded);
+                }
+                if (sidx == top_bstate) {
+                    top.back().count += vert_cnt;
+                } else {
+                    const pc::State &st = bs[sidx];
+
+                    if (!top.empty() && top.back().first + top.back().count == sent &&
+                        !(top.back().batch->state.flags & pc::BATCH_RESIDENT) &&
+                        same_state_words(top.back().batch->state, st)) {
+                        top.back().count += vert_cnt;
+                    } else {
+                        pc::Batch nb;
+
+                        nb.state = st;
+                        nb.first = sent;
+                        nb.count = vert_cnt;
+                        blend_batches.push_back(nb);
+                        top.push_back(Placed{&blend_batches.back(), sent, vert_cnt});
+                    }
+                    top_bstate = sidx;
+                }
+                sent += vert_cnt;
+                continue;
+            }
+            const pc::State &st = bs[sidx];
+            bool to_under = play && sa3ds_hud_bottom &&
+                            (cached_flags & pc::BATCH_SPRITE_2D);
+
+            if (to_under) {
+                for (uint32_t ti = 0; ti < tri_cnt; ti++) {
+                    const pc::Vertex *tc = tbase[ti].corners;
+                    Corner *__restrict dst = to + ti * 3U;
+                    float x = (tc[0].at[0] + tc[1].at[0] + tc[2].at[0]) / 3.0F;
+                    float y = (tc[0].at[1] + tc[1].at[1] + tc[2].at[1]) / 3.0F;
+
+                    for (int k = 0; k < 3; k++) {
+                        place_bottom(tc[k], x > 320.0F, y > 240.0F, dst[k]);
+                    }
+                }
+                guard(to, vert_cnt, screen_safe);
+            } else {
+                if (play && (cached_flags & pc::BATCH_SPRITE_2D)) {
+                    for (uint32_t ti = 0; ti < tri_cnt; ti++) {
+                        const pc::Vertex *tc = tbase[ti].corners;
+                        Corner *__restrict dst = to + ti * 3U;
+                        float x = (tc[0].at[0] + tc[1].at[0] + tc[2].at[0]) / 3.0F;
+                        float y = (tc[0].at[1] + tc[1].at[1] + tc[2].at[1]) / 3.0F;
+                        float ax = x < 640.0F / 3.0F ? 0.0F : x > 1280.0F / 3.0F ? 640.0F : 320.0F;
+                        float ay = y < 480.0F / 3.0F ? 0.0F : y > 960.0F / 3.0F ? 480.0F : 240.0F;
+
+                        for (int k = 0; k < 3; k++) {
+                            pc::Vertex v = tc[k];
+
+                            v.at[0] = ax + (v.at[0] - ax) * hud_scale;
+                            v.at[1] = ay + (v.at[1] - ay) * hud_scale;
+                            place(v, true, u.view, b.lens, b.camera, dst[k]);
+                        }
+                    }
+                } else {
+                    for (uint32_t ti = 0; ti < tri_cnt; ti++) {
+                        const pc::Vertex *tc = tbase[ti].corners;
+                        Corner *__restrict dst = to + ti * 3U;
+
+                        for (int k = 0; k < 3; k++) {
+                            place(tc[k], true, u.view, b.lens, b.camera, dst[k]);
+                        }
+                    }
+                }
+                bool uv_bounded = (cached_flags & pc::BATCH_BOUNDED_UV) != 0;
+                guard(to, vert_cnt, screen_safe, false, uv_bounded);
+            }
+            auto &list = to_under ? under : top;
+            uint16_t &last_idx = to_under ? under_bstate : top_bstate;
+
+            if (!list.empty() && list.back().first + list.back().count == sent &&
+                !(list.back().batch->state.flags & pc::BATCH_RESIDENT) &&
+                (sidx == last_idx || same_state_words(list.back().batch->state, st))) {
+                list.back().count += vert_cnt;
+                last_idx = sidx;
+            } else {
+                pc::Batch nb;
+
+                nb.state = st;
+                nb.first = sent;
+                nb.count = vert_cnt;
+                blend_batches.push_back(nb);
+                list.push_back(Placed{&blend_batches.back(), sent, vert_cnt});
+                last_idx = sidx;
+            }
+            sent += vert_cnt;
+        }
+    }
     uint32_t drop = sent;
 
     sent = backdrop(b, sent);
+    /* the VMU, or a garden's menu, over the backdrop, where the HUD stays on
+     * the top screen: its flat rectangles, then its letters */
+    uint32_t vmu_from = sent, text_from = sent;
+    static std::vector<Corner> menu_flat, menu_text;
+
+    menu_flat.clear();
+    menu_text.clear();
+    if (!sa3ds_hud_bottom && native_vmu_show_on()) {
+        bottom_menu(menu_flat, menu_text);
+        if (!font_made) {
+            menu_text.clear();
+        }
+        if (sent + menu_flat.size() + menu_text.size() <= most_corners) {
+            memcpy(&b.corners[sent], menu_flat.data(), menu_flat.size() * sizeof(Corner));
+            sent += menu_flat.size();
+            text_from = sent;
+            memcpy(&b.corners[sent], menu_text.data(), menu_text.size() * sizeof(Corner));
+            sent += menu_text.size();
+        } else {
+            text_from = sent;
+        }
+    }
     sa3ds_ticks_parts[1] += sa3ds_profile_tick() - part_at;
     part_at = sa3ds_profile_tick();
     GSPGPU_FlushDataCache(b.corners, sent * sizeof(Corner));
     sa3ds_ticks_parts[2] += sa3ds_profile_tick() - part_at;
     part_at = sa3ds_profile_tick();
 
-    /* the 3D slider: at 0 the left eye's picture alone, which the screen
-     * shows to both */
+    /* the 3D slider: at 0 (or within Old 3DS mechanical deadzone) render one
+     * eye only, preventing slider noise from halving FPS on physical hardware */
     float slider = osGet3DSliderState();
+    if ((!sa3ds_has_core2 && slider <= 0.26F) || slider < 0.05F) {
+        slider = 0.0F;
+    }
     int eyes = slider > 0.0F ? 2 : 1;
 
     for (int eye = 0; eye < eyes; eye++) {
@@ -1409,8 +2913,20 @@ void render(Backend &b)
     C3D_RenderTargetClear(b.bottom, C3D_CLEAR_ALL, 0x000000ff, 0);
     C3D_FrameDrawOn(b.bottom);
     C3D_CullFace(GPU_CULL_NONE);
-    if (sent > drop) {
+    if (vmu_from > drop) {
         draw_backdrop(b, drop);
+    }
+    if (text_from > vmu_from) {
+        /* the backdrop's state draws the menu's flat rectangles too */
+        C3D_DrawArrays(GPU_TRIANGLES, (int)vmu_from, (int)(text_from - vmu_from));
+    }
+    if (sent > text_from) {
+        /* its letters: the font's alpha over what lies under them */
+        C3D_TexBind(0, &font_tex);
+        combine(0, true);
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                       GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+        C3D_DrawArrays(GPU_TRIANGLES, (int)text_from, (int)(sent - text_from));
     }
     sa3ds_draw_step = 5;
     draw_batches(b, under, 0.0F, false);
@@ -1445,6 +2961,7 @@ sa_result sa::backend_create(sa_engine &engine)
         return SA_ERR_FULL;
     }
     b->started = svcGetSystemTick();
+    b->vram_stage = linearAlloc(VRAM_STAGE_BYTES);
     b->resources.resize(engine.desc.resources);
     b->textures.reserve(engine.desc.resources);
     b->scene.open(SA_PC_BLEND_TRIANGLE);
@@ -1493,6 +3010,25 @@ sa_result sa::backend_create(sa_engine &engine)
     b->bottom = C3D_RenderTargetCreate(BOTTOM_H, BOTTOM_W, GPU_RB_RGBA8,
                                        GPU_RB_DEPTH24_STENCIL8);
     C3D_RenderTargetSetOutput(b->bottom, GFX_BOTTOM, GFX_LEFT, DISPLAY_FLAGS);
+    /* the garden menu's letters (bottom_text) */
+    market_load();
+    if (FILE *file = fopen("sdmc:/sa3ds/settings.txt", "r")) {
+        char line[128];
+        int n;
+        while (fgets(line, sizeof line, file)) {
+            if (sscanf(line, "touchcamera %d", &n) == 1) orbit.enabled = n != 0;
+            if (sscanf(line, "camsensitivity %d", &n) == 1)
+                orbit.sensitivity = n < 25 ? 25 : n > 200 ? 200 : n;
+            if (sscanf(line, "caminvertx %d", &n) == 1) orbit.sx = n ? -1 : 1;
+            if (sscanf(line, "caminverty %d", &n) == 1) orbit.sy = n ? -1 : 1;
+        }
+        fclose(file);
+    }
+    if (FILE *file = fopen(VMU_PREF, "rb")) {
+        vmu_digital.store(fgetc(file) == 'd');
+        fclose(file);
+    }
+    make_font();
     b->shader_dvlb = DVLB_ParseFile((u32 *)draw_v_shbin, draw_v_shbin_size);
     shaderProgramInit(&b->program);
     shaderProgramSetVsh(&b->program, &b->shader_dvlb->DVLE[0]);
@@ -1512,28 +3048,13 @@ sa_result sa::backend_create(sa_engine &engine)
         return SA_ERR_FULL;
     }
     if (resident_corners != 0) {
-        /* in VRAM where it has room: the GPU reads a vertex buffer there as
-         * well, and the textures, which an Old 3DS's linear memory runs short
-         * of (Mystic Ruins), keep its 1.8 MB. the CPU writes VRAM uncached */
-        /* an Old 3DS's VRAM takes a larger ring where it has the room,
-         * which its frame's single-size targets leave: a picture of Twinkle
-         * Park's spans some 36000 corners, past half of 65536, and each
-         * entry past half the ring's age went up again each picture */
+        /* Keep CPU-written resident corners in linear memory on Old 3DS:
+         * direct CPU writes to VRAM data-abort on physical Old 3DS (0x1F106808),
+         * and GX_RequestDma inside a frame stalls GSP/Azahar. New 3DS can use
+         * VRAM directly. Textures still spill to VRAM via C3D_TexInitVRAM when
+         * linear memory fills up (Mystic Ruins / train). */
         b->lit = nullptr;
-        if (!sa3ds_has_core2) {
-            /* VRAM's banks take an allocation within one, and the targets
-             * leave neither whole: the largest ring up to twice the size
-             * that one holds, in steps of 4096 corners */
-            for (uint32_t corners = 2 * resident_corners; corners > resident_corners;
-                 corners -= 4096) {
-                b->lit = static_cast<pc::LitCorner *>(vramAlloc(corners * sizeof(pc::LitCorner)));
-                if (b->lit != nullptr) {
-                    resident_corners = corners;
-                    break;
-                }
-            }
-        }
-        if (b->lit == nullptr) {
+        if (sa3ds_has_core2) {
             b->lit = static_cast<pc::LitCorner *>(vramAlloc(resident_corners * sizeof(pc::LitCorner)));
         }
         lit_in_vram = b->lit != nullptr;
@@ -1628,7 +3149,38 @@ sa_result sa_input_sample(sa_engine *engine, uint32_t port, sa_pad *pad)
 
     hidScanInput();
     keys = hidKeysHeld();
+    touchPosition touch = {};
+    if (keys & KEY_TOUCH) hidTouchRead(&touch);
+    uint64_t now = osGetTime();
+    cancelOrbit = false;
+    if (garden_now() || !orbit.active || now - orbit.lastFrame > 500) {
+        orbit.clear();
+        if (garden_now() && (hidKeysDown() & KEY_TOUCH)) bottom_tap(touch.px, touch.py);
+    } else {
+        orbit.sample(now, keys & KEY_TOUCH, touch.px, touch.py, keys & (KEY_L | KEY_ZL));
+        if (orbit.consumeL) keys &= ~(KEY_L | KEY_ZL);
+        cancelOrbit = keys & (KEY_L | KEY_ZL | KEY_R | KEY_ZR);
+    }
+    static u32 shopConsumed;
+    shopConsumed &= keys;
+    if (garden_now() && garden_tab==TAB_SHOP && nearby && !sa3ds_hud_bottom) {
+        shopConsumed |= keys & (KEY_DUP | KEY_DDOWN | KEY_A | KEY_B);
+        u32 pressed=hidKeysDown();
+        if (pressed & KEY_B) market_back();
+        else if (pressed & KEY_A) {
+            if (selected>=0) market_confirm(); else market_choose(cursor);
+        } else if (selected<0 && (pressed & (KEY_DUP | KEY_DDOWN)))
+            cursor=(cursor+((pressed & KEY_DUP) ? 2 : 1))%3;
+    }
+    keys &= ~shopConsumed;
     hidCircleRead(&circle);
+    /* the VMU game takes the buttons while its tab shows in a garden, and
+     * the game the pad's neutral */
+    if (vmu_game_frame(keys, circle, !sa3ds_hud_bottom && garden_now() != nullptr &&
+                                         garden_tab == TAB_ADVENTURE)) {
+        keys = 0;
+        circle.dx = circle.dy = 0;
+    }
     held |= keys & KEY_A ? PAD_A : 0;
     held |= keys & KEY_B ? PAD_B : 0;
     held |= keys & KEY_X ? PAD_X : 0;
@@ -1716,6 +3268,9 @@ sa_result sa_storage_read(sa_engine *engine, const char *name, void *buffer,
         (buffer == nullptr && bytes != 0)) {
         return SA_ERR_INVALID;
     }
+    if (!sa3ds_save::recover(name)) {
+        return SA_ERR_IO;
+    }
     if (!(file = fopen(name, "rb"))) {
         return errno == ENOENT ? SA_ERR_MISSING : SA_ERR_IO;
     }
@@ -1757,8 +3312,7 @@ sa_result sa_storage_write(sa_engine *engine, const char *name,
         remove(fresh.c_str());
         return SA_ERR_IO;
     }
-    remove(name);
-    if (rename(fresh.c_str(), name) != 0) {
+    if (!sa3ds_save::install(name, fresh.c_str())) {
         return SA_ERR_IO;
     }
     return finished(*engine, (int32_t)put, request);
@@ -2043,6 +3597,86 @@ void guard_mixing(Backend &b, uint64_t mixing_ticks)
     }
 }
 
+static void set_stream_mix(int ch, uint32_t channels, bool mono, float gain)
+{
+    float mix[12] = {};
+
+    if (channels == 2) {
+        if (mono) {
+            mix[0] = mix[1] = mix[2] = mix[3] = gain;
+        } else {
+            mix[0] = gain;
+            mix[3] = gain;
+        }
+    } else {
+        mix[0] = gain;
+        mix[1] = gain;
+    }
+    ndspChnSetMix(ch, mix);
+}
+
+static void service_hw_streams(Backend &b)
+{
+    if (!b.hw_streams) {
+        return;
+    }
+    for (uint32_t i = 0; i < STREAM_HW_COUNT; i++) {
+        const int ch = static_cast<int>(1U + i);
+        const pc::Sound::StreamHwInfo info = b.sound.stream_hw_info(i);
+
+        if (!info.playing || info.rate == 0 || info.channels == 0 || info.channels > 2) {
+            if (b.stream_active[i]) {
+                ndspChnWaveBufClear(ch);
+                for (ndspWaveBuf &w : b.stream_waves[i]) {
+                    w.status = NDSP_WBUF_FREE;
+                }
+                b.stream_active[i] = false;
+            }
+            continue;
+        }
+        const bool restart = !b.stream_active[i] ||
+                             info.serial != b.stream_serial[i] ||
+                             info.rate != b.stream_rate[i] ||
+                             info.channels != b.stream_channels[i];
+
+        if (restart) {
+            ndspChnWaveBufClear(ch);
+            ndspChnReset(ch);
+            ndspChnSetInterp(ch, NDSP_INTERP_LINEAR);
+            ndspChnSetRate(ch, static_cast<float>(info.rate));
+            ndspChnSetFormat(ch, info.channels == 2 ? NDSP_FORMAT_STEREO_PCM16
+                                                    : NDSP_FORMAT_MONO_PCM16);
+            set_stream_mix(ch, info.channels, info.mono, info.gain);
+            for (ndspWaveBuf &w : b.stream_waves[i]) {
+                w.status = NDSP_WBUF_FREE;
+            }
+            b.stream_serial[i] = info.serial;
+            b.stream_rate[i] = info.rate;
+            b.stream_channels[i] = info.channels;
+            b.stream_gain[i] = info.gain;
+            b.stream_mono[i] = info.mono;
+            b.stream_active[i] = true;
+        } else if (info.gain != b.stream_gain[i] || info.mono != b.stream_mono[i]) {
+            set_stream_mix(ch, info.channels, info.mono, info.gain);
+            b.stream_gain[i] = info.gain;
+            b.stream_mono[i] = info.mono;
+        }
+        for (ndspWaveBuf &wave : b.stream_waves[i]) {
+            if (wave.status != NDSP_WBUF_FREE && wave.status != NDSP_WBUF_DONE) {
+                continue;
+            }
+            uint32_t got = b.sound.stream_pull(i, wave.data_pcm16, STREAM_HW_FRAMES);
+
+            if (got == 0) {
+                break;
+            }
+            wave.nsamples = got;
+            DSP_FlushDataCache(wave.data_pcm16, got * info.channels * sizeof(int16_t));
+            ndspChnWaveBufAdd(ch, &wave);
+        }
+    }
+}
+
 void audio_main(void *data)
 {
     Backend &b = *static_cast<Backend *>(data);
@@ -2081,6 +3715,7 @@ void audio_main(void *data)
             DSP_FlushDataCache(wave.data_pcm16, AUDIO_FRAMES * 4);
             ndspChnWaveBufAdd(0, &wave);
         }
+        service_hw_streams(b);
         sa3ds_audio_busy = 0;
         LightEvent_Wait(&b.audio_due);
     }
@@ -2129,6 +3764,24 @@ void open_sound(Backend &b)
         b.waves[i].status = NDSP_WBUF_FREE;
     }
     LightEvent_Init(&b.audio_due, RESET_ONESHOT);
+    b.stream_wave_data = static_cast<int16_t *>(
+        linearAlloc(STREAM_HW_COUNT * AUDIO_BUFFERS * STREAM_HW_FRAMES * 2 * sizeof(int16_t)));
+    if (b.stream_wave_data != nullptr) {
+        memset(b.stream_wave_data, 0,
+               STREAM_HW_COUNT * AUDIO_BUFFERS * STREAM_HW_FRAMES * 4);
+        for (uint32_t s = 0; s < STREAM_HW_COUNT; s++) {
+            for (uint32_t i = 0; i < AUDIO_BUFFERS; i++) {
+                b.stream_waves[s][i].data_pcm16 =
+                    b.stream_wave_data + (s * AUDIO_BUFFERS + i) * STREAM_HW_FRAMES * 2;
+                b.stream_waves[s][i].nsamples = STREAM_HW_FRAMES;
+                b.stream_waves[s][i].status = NDSP_WBUF_FREE;
+            }
+            b.stream_active[s] = false;
+        }
+        b.hw_streams = true;
+        b.sound.set_streams_external(true);
+        fprintf(stderr, "engine: ADX streams offloaded to hardware NDSP channels 1..2\n");
+    }
     ndspSetCallback(audio_ready, &b);
     b.sound_made = true;
     /* the New 3DS's third core, which the game's thread leaves free, where
@@ -2192,8 +3845,18 @@ void close_sound(Backend &b)
     threadJoin(b.audio, U64_MAX);
     threadFree(b.audio);
     ndspChnWaveBufClear(0);
+    if (b.hw_streams) {
+        for (uint32_t i = 0; i < STREAM_HW_COUNT; i++) {
+            ndspChnWaveBufClear(static_cast<int>(1U + i));
+        }
+    }
     ndspSetCallback(nullptr, nullptr);
     ndspExit();
+    if (b.stream_wave_data != nullptr) {
+        linearFree(b.stream_wave_data);
+        b.stream_wave_data = nullptr;
+    }
+    b.hw_streams = false;
     linearFree(b.wave_data);
     b.sound.destroy();
     b.sound_made = false;
@@ -2292,17 +3955,19 @@ sa_result sa_resource_create(sa_engine *engine, const sa_resource_desc *desc,
     if (gpu != nullptr) {
         memcpy(&head, gpu, sizeof head);
     }
-    if (desc->kind == SA_KIND_TEXTURE &&
-        !(gpu != nullptr ? copy_texture(b, head, gpu + sizeof head, made.texture)
-                         : make_texture(b, image, made.texture))) {
-        fprintf(stderr, "engine: no room for a %lux%lu texture\n",
-                (unsigned long)(gpu ? head.width : image.width),
-                (unsigned long)(gpu ? head.height : image.height));
-        engine->resources.give(handle);
-        engine->event_reserved--;
-        return SA_ERR_FULL;
+    if (desc->kind == SA_KIND_TEXTURE) {
+        if (!(gpu != nullptr ? copy_texture(b, head, gpu + sizeof head, made.texture)
+                             : make_texture(b, image, made.texture))) {
+            fprintf(stderr, "engine: no room for a %lux%lu texture\n",
+                    (unsigned long)(gpu ? head.width : image.width),
+                    (unsigned long)(gpu ? head.height : image.height));
+            engine->resources.give(handle);
+            engine->event_reserved--;
+            return SA_ERR_FULL;
+        }
+        b.texture_gen++;
     }
-    b.resources[engine->resources.find(handle)] = made;
+    b.resources[engine->resources.find(handle)] = std::move(made);
     *resource = handle;
     return SA_OK;
 }
@@ -2325,6 +3990,7 @@ sa_result sa_resource_release(sa_engine *engine, sa_handle resource)
     }
     if (b.resources[slot].texture != 0) {
         b.dying_textures.push_back(b.resources[slot].texture);
+        b.texture_gen++;
     }
     b.resources[slot] = Resource{};
     engine->resources.give(resource);
@@ -2354,6 +4020,8 @@ sa_result sa_present_begin(sa_engine *engine, const sa_picture *picture)
     }
     arena.reset();
     b.shade_count = 0;
+    b.last_shade = nullptr;
+    b.last_shade_id = UINT32_MAX;
     b.light_count = 0;
     b.picture = &arena;
     b.views[0] = 0;
@@ -2444,6 +4112,8 @@ sa_result sa_present_shade(sa_engine *engine, const sa_shade *shade)
         b.shade_count--;
     }
     b.shades[b.shade_count++] = *shade;
+    b.last_shade_id = shade->shade;
+    b.last_shade = &b.shades[b.shade_count - 1];
     return SA_OK;
 }
 
@@ -2533,10 +4203,22 @@ sa_result sa_present_draw(sa_engine *engine, const sa_draw *draws, uint32_t coun
             b.refused++;
             continue;
         }
+        const uint32_t *tex_ptr = textures;
         bool ok = true;
 
-        for (uint32_t k = 0; k < m->material_count && k < MOST_MATERIALS; k++) {
-            ok = ok && texture_of(*engine, m->materials[k].texture, textures[k]);
+        if (m->resolved_gen == b.texture_gen) {
+            ok = m->resolved_ok;
+            tex_ptr = m->resolved_textures.data();
+        } else {
+            uint32_t n = std::min(m->material_count, MOST_MATERIALS);
+
+            m->resolved_textures.resize(n);
+            for (uint32_t k = 0; k < n; k++) {
+                ok = ok && texture_of(*engine, m->materials[k].texture, m->resolved_textures[k]);
+            }
+            m->resolved_ok = ok;
+            m->resolved_gen = b.texture_gen;
+            tex_ptr = m->resolved_textures.data();
         }
         if (!ok || !b.scene.room(mesh.triangles)) {
             b.refused++;
@@ -2546,7 +4228,7 @@ sa_result sa_present_draw(sa_engine *engine, const sa_draw *draws, uint32_t coun
 
         uint64_t drawn = sa3ds_profile_tick();
 
-        b.scene.draw(d, mesh, m->materials, textures, *shade, lights, view);
+        b.scene.draw(d, mesh, m->materials, tex_ptr, *shade, lights, view);
         sa3ds_ticks_meshes += sa3ds_profile_tick() - drawn;
     }
     return SA_OK;
@@ -2625,7 +4307,7 @@ sa_result sa_present_end(sa_engine *engine)
         reuse_worked += worked;
         reuse_reused += reused;
     }
-    b.scene.finish();
+    b.scene.finish_sort_only();
     sa3ds_ticks_parts[0] += sa3ds_profile_tick() - ended;
     render(b);
     sa3ds_draw_step = 0;
@@ -2816,7 +4498,12 @@ void sa_3ds_close(sa_engine *engine)
 
     fprintf(stderr, "engine: %lu pictures, %lu draws refused\n",
             (unsigned long)b.pictures, (unsigned long)b.refused);
+    vmu_game_stop(VMU_GAME_OFF);
     close_sound(b);
+    if (b.vram_stage != nullptr) {
+        linearFree(b.vram_stage);
+        b.vram_stage = nullptr;
+    }
     if (b.gpu) {
         for (Texture &t : b.textures) {
             if (t.live) {

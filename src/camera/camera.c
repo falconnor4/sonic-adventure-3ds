@@ -364,8 +364,94 @@ void camera_create_advertise(void)
     camera_perspective = PERSPECTIVE, njSetPerspective(PERSPECTIVE);
 }
 
+#ifdef SA3DS_TOUCH_CAMERA
+#include "progress/demo.h"
+#include "progress/recorder.h"
+
+extern int sa3ds_touch_read(int allowed, int *dx, int *dy, int *zoom);
+static int orbit_active, orbit_hold;
+static Angle orbit_yaw, orbit_pitch;
+static Float orbit_radius;
+
+static void camera_touch(struct task_work *work)
+{
+    int dx, dy, zoom, input;
+    int mode = camera_control->mode;
+    NJS_POINT3 center;
+    NJS_VECTOR arm;
+    Float flat;
+    /* FOLLOW, KNUCKLES, KNUCKLES2, MAGONOTE and SONIC, including
+     * area versions. Leave events, rails and forced angles alone. */
+    int follow = (mode >= 0 && mode <= 17 && (mode & 3) < 2) ||
+        mode == 36 || mode == 37 || /* NEWFOLLOW */
+        mode == 39 || mode == 40 || /* POINT (Emerald Coast) */
+        mode == 42 || mode == 43 || /* SONIC_P */
+        mode == 58 || mode == 59;   /* FOLLOW_G */
+    int allowed = player_work[0] && follow &&
+        camera_control->level <= CAMERA_LEVEL_AREA &&
+        camera_action_state == ACTION_NONE && !demo_playing && !recording_on &&
+        stage_in_play() && !stage_paused() &&
+        (stage_current < STAGE_ACTION_LAST ||
+         (stage_current >= STAGE_STATION_SQUARE && stage_current <= STAGE_PAST));
+
+    input = sa3ds_touch_read(allowed, &dx, &dy, &zoom);
+    if (!input || !camera_control->steps) {
+        orbit_active = 0;
+        return;
+    }
+    if (input == 1) {
+        if (!orbit_active) return;
+        if (orbit_hold > 0) orbit_hold--;
+        else if (!camera_player_still || pad_records[0].x1 || pad_records[0].y1) {
+            orbit_active = 0;
+            return;
+        }
+    } else orbit_hold = 30;
+
+    center = player_work[0]->pos;
+    center.y += 7.5F;
+    if (input == 3) {
+        orbit_yaw = 0xc000 - player_work[0]->ang.y;
+        orbit_pitch = -0x800;
+        orbit_radius = 50.0F;
+    } else if (!orbit_active) {
+        arm.x = work->pos.x - center.x;
+        arm.y = work->pos.y - center.y;
+        arm.z = work->pos.z - center.z;
+        flat = njSqrt(arm.x*arm.x + arm.z*arm.z);
+        orbit_yaw = (Angle)(atan2f(arm.x, arm.z) * ANGLE_PER_RADIAN);
+        orbit_pitch = (Angle)(atan2f(-arm.y, flat) * ANGLE_PER_RADIAN);
+        orbit_radius = njSqrt(flat*flat + arm.y*arm.y);
+    }
+    orbit_active = 1;
+    orbit_yaw = (orbit_yaw + dx) & 0xffff;
+    orbit_pitch += dy;
+    if (orbit_pitch < -0x2900) orbit_pitch = -0x2900;
+    if (orbit_pitch > 0xb00) orbit_pitch = 0xb00;
+    orbit_radius += zoom * 0.003F;
+    if (orbit_radius < 18.0F) orbit_radius = 18.0F;
+    if (orbit_radius > 85.0F) orbit_radius = 85.0F;
+    flat = orbit_radius * njCos(orbit_pitch);
+    arm.x = flat * njSin(orbit_yaw);
+    arm.y = -orbit_radius * njSin(orbit_pitch);
+    arm.z = flat * njCos(orbit_yaw);
+    camera_sweep_hits(&center, &arm, NULL, 4.0F);
+    flat = njSqrt(arm.x*arm.x + arm.z*arm.z);
+    if (flat < 1.0F) return;
+    work->pos.x = center.x + arm.x;
+    work->pos.y = center.y + arm.y;
+    work->pos.z = center.z + arm.z;
+    work->ang.y = (Angle)(atan2f(arm.x, arm.z) * ANGLE_PER_RADIAN);
+    work->ang.x = (Angle)(atan2f(-arm.y, flat) * ANGLE_PER_RADIAN);
+}
+#endif
+
 static void camera_task_destroy(struct task *task)
 {
+#ifdef SA3DS_TOUCH_CAMERA
+    orbit_active = 0;
+    sa3ds_touch_read(0, NULL, NULL, NULL);
+#endif
     camera_work = NULL;
 }
 
@@ -406,6 +492,9 @@ static void camera_task_step(struct task *task)
         }
         camera_start_at_player();
         camera_run_mode(work);
+#ifdef SA3DS_TOUCH_CAMERA
+        camera_touch(work);
+#endif
         camera_apply_view(work);
         work->mode = CAMERA_TASK_RUN;
         task->draw = camera_task_draw_tint;
@@ -445,6 +534,9 @@ static void camera_task_step(struct task *task)
         }
         camera_cut = FALSE;
         camera_run_mode(work);
+#ifdef SA3DS_TOUCH_CAMERA
+        camera_touch(work);
+#endif
         camera_apply_view(work);
         camera_draw_tint();
         camera_settle_adjust(work, camera_last);

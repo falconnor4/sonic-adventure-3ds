@@ -81,6 +81,9 @@ static uint8_t card[BLOCKS * BLOCK];
 static uint8_t staged[BLOCKS * BLOCK];
 static const char *card_path;
 static int loaded;
+/* A pending VMU write belongs to the game last read. A station may
+ * replace or rewrite that game between a failed store and a retry. */
+static int game_current;
 static int found_at;
 /* the game's callback, as BU_COMPLETECALLBACK declares it */
 static int (*complete)(int32_t drive, int32_t op, int32_t status,
@@ -89,6 +92,7 @@ static int mounted;
 
 void native_card_open(const char *path)
 {
+    game_current = 0;
     card_path = path;
 }
 
@@ -822,6 +826,43 @@ static int32_t commit(int32_t result)
     return result;
 }
 
+/* the card's mini-game, for a VMU to run (vmu.c): out takes the card's whole
+ * image, the game file's blocks laid from block 0 as a VMU runs it from its
+ * flash. it gives the game's bytes, or 0 where the card holds none */
+uint32_t native_card_game(uint8_t *out)
+{
+    uint8_t *entry;
+    uint32_t blocks, block;
+
+    if (!inserted() || !(entry = game_of(card))) {
+        return 0;
+    }
+    game_current = 1;
+    memcpy(out, card, sizeof card);
+    blocks = half(entry + ENTRY_BLOCKS);
+    block = half(entry + ENTRY_FIRST);
+    for (uint32_t at = 0; at < blocks && block < BLOCKS; at++) {
+        memcpy(out + at * BLOCK, card + block * BLOCK, BLOCK);
+        block = half(fat_at(card, block));
+    }
+    return blocks * BLOCK;
+}
+
+/* the mini-game's blocks back to the card from image, as native_card_game
+ * laid them. Return 1 on success, 0 on a write failure, -1 for a stale game. */
+int native_card_game_store(const uint8_t *image)
+{
+    uint8_t *entry;
+    char name[NAME + 1];
+
+    if (!game_current || !inserted() || !(entry = game_of(card))) {
+        return -1;
+    }
+    memcpy(name, entry + ENTRY_NAME, NAME);
+    name[NAME] = 0;
+    return commit(rewrite(stage(), name, image, 0, half(entry + ENTRY_BLOCKS))) == BUD_ERR_OK;
+}
+
 /* each of the four calls below changes a copy of the card, which takes the
  * card's place once it is stored. a change the card refuses, or one store
  * can't keep, leaves the card as it was. on a mounted card the result goes to
@@ -837,6 +878,15 @@ int32_t buSaveFile(int32_t drive, const char *name, const void *buffer,
                 commit(put(stage(), name, buffer, blocks)));
 }
 
+static int32_t commit_station_game(int32_t result)
+{
+    result = commit(result);
+    if (result == BUD_ERR_OK) {
+        game_current = 0;
+    }
+    return result;
+}
+
 int32_t buSaveExecFile(int32_t drive, const char *name, const void *buffer,
                        uint32_t blocks, const void *time, uint32_t flag)
 {
@@ -845,7 +895,7 @@ int32_t buSaveExecFile(int32_t drive, const char *name, const void *buffer,
         return BUD_ERR_NO_DISK;
     }
     return done(drive, BUD_OP_SAVEEXECFILE,
-                commit(put_game(stage(), name, buffer, blocks)));
+                commit_station_game(put_game(stage(), name, buffer, blocks)));
 }
 
 int32_t buRewriteExecFile(int32_t drive, const char *name, const void *buffer,
@@ -855,7 +905,7 @@ int32_t buRewriteExecFile(int32_t drive, const char *name, const void *buffer,
         return BUD_ERR_NO_DISK;
     }
     return done(drive, BUD_OP_REWRITEEXECFILE,
-                commit(rewrite(stage(), name, buffer, first, blocks)));
+                commit_station_game(rewrite(stage(), name, buffer, first, blocks)));
 }
 
 int32_t buDeleteFile(int32_t drive, const char *name)

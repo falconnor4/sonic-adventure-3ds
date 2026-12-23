@@ -210,6 +210,20 @@ public:
     void set_rate(double hz);
     double rate() const;
     bool effects_bypassed() const { return effects_bypassed_; }
+#ifdef SA_3DS
+    void set_streams_external(bool on) { streams_external_ = on; }
+    bool streams_external() const { return streams_external_; }
+    struct StreamHwInfo {
+        bool playing = false;
+        bool mono = false;
+        uint32_t rate = 0;
+        uint32_t channels = 0;
+        uint32_t serial = 0;
+        float gain = 0.0F;
+    };
+    StreamHwInfo stream_hw_info(uint32_t index) const;
+    uint32_t stream_pull(uint32_t index, int16_t *out, uint32_t frames);
+#endif
 
 private:
     bool push(const Entry &entry, const void *data, uint32_t bytes);
@@ -233,8 +247,30 @@ private:
     int32_t loop_first(Voice &voice);
     void voice_frame(Voice &voice, float &left, float &right);
 #ifdef SA_3DS
-    void voice_block(Voice &voice, float *__restrict left, float *__restrict right,
+    static constexpr uint32_t PCM_CACHE_SLOTS = 16;
+    static constexpr uint32_t PCM_CACHE_MAX_SAMPLES = 98304;
+    static constexpr uint32_t PCM_CACHE_MAX_BYTES = 524288;
+    struct PcmCacheEntry {
+        uint32_t start = 0;
+        uint32_t loop_start = 0;
+        uint32_t loop_end = 0;
+        uint32_t byte_len = 0;
+        uint32_t pcm_bytes = 0;
+        uint32_t used = 0;
+        int16_t *pcm = nullptr;
+    };
+    PcmCacheEntry pcm_cache_[PCM_CACHE_SLOTS] = {};
+    uint32_t pcm_cache_bytes_ = 0;
+    uint32_t pcm_cache_clock_ = 0;
+    const int16_t *pcm_cache_get(const Voice &v);
+    void pcm_cache_invalidate(uint32_t addr, uint32_t bytes);
+    void pcm_cache_clear();
+    void voice_block(Voice &voice, int32_t *__restrict left, int32_t *__restrict right,
                      uint32_t count);
+    void voice_block_run(Voice &voice, int32_t *__restrict left, int32_t *__restrict right,
+                         uint32_t count, double pitch_mul, float gain_mul);
+    void stream_block(Stream &stream, int32_t *__restrict left, int32_t *__restrict right,
+                      uint32_t count);
     void render_blocks(int16_t *out, uint32_t frames);
 #endif
     void stream_frame(Stream &stream, float &left, float &right);
@@ -268,6 +304,10 @@ private:
      * changes them: note_on inserts, voice_frame retires, silence clears. */
     uint8_t active_voices_[VOICES] = {};
     uint32_t active_voice_count_ = 0;
+#ifdef SA_3DS
+    bool streams_external_ = false;
+    uint32_t stream_serial_[STREAMS] = {};
+#endif
     void activate_voice(Voice &voice);
     Channel channels_[PORTS][CHANNELS] = {};
     Stream streams_[STREAMS] = {};

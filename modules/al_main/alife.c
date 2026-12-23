@@ -416,8 +416,131 @@ static void entries_update(void)
     }
 }
 
+#ifdef SA3DS_MARKET
+#include "al_main/models.h"
+#include "al_main/tree.h"
+#include "event/script.h"
+#include "draw/draw.h"
+
+extern NJS_OBJECT dat_0c922420; /* AL_MAIN child Chao tree */
+extern int market_poll(int nearShop, int hasFruit);
+extern int market_pay(int item);
+extern void market_result(int status);
+static NJS_POINT3 stall;
+static Angle facing;
+static int ready;
+
+/* A display-only merchant never occupies a save slot or participates in AI. */
+static void merchant_draw(void)
+{
+    if (!ready || !draw_in_view(stall.x, stall.y, stall.z, 12.0F)) return;
+    njSetTexture(&alife_chao_texlist);
+    njPushMatrix(NULL);
+    njTranslateV(NULL, &stall);
+    njRotateY(NULL, facing + 0x4000);
+    njScale(NULL, 1.45F, 1.45F, 1.45F);
+    njSimpleDrawObject(&dat_0c922420);
+    njPopMatrix(1);
+}
+
+static void merchant_step(void)
+{
+    extern int market_speech(void);
+    static char *lines[][4] = {
+        {NULL},
+        {"Thanks!", NULL},
+        {"You need more rings.", NULL},
+        {"You have too many items in the garden.", NULL},
+        {"You don't have anything to sell.", "Bring a fruit here to sell it.", NULL},
+        {"Please check your ring wallet.", NULL},
+        {"Thanks!", NULL},
+        {"Welcome to the Black Market!", "You can buy various items with your rings.", "What can I do for you?", NULL},
+        {"It will cost 10 rings.", "Do you want to buy Garden Fruit?", NULL},
+        {"It will cost 20 rings.", "Do you want to buy Special Fruit?", NULL},
+        {"It will cost 100 rings.", "Do you want to buy a Chao Egg?", NULL},
+        {"There are a lot of good items!", NULL},
+        {"I will buy it for 5 rings.", "Do you want to sell that item?", "Remember, you can't get it back once you sell it.", NULL},
+        {"Come again.", NULL},
+        {"No deal?", NULL},
+        {"What can I do for you?", NULL}
+    };
+    int line;
+    struct task_work *player = player_work[0];
+    struct alife_entry *entry;
+    struct task *task;
+    struct chao *egg;
+    NJS_POINT3 pos;
+    NJS_VECTOR speed = {0.0F, 0.25F, 0.0F};
+    int item;
+    if (!ready || !player) return;
+    merchant_draw();
+    line = market_speech();
+    if (line>0 && line<16) message_show_timed(lines[line]);
+    entry = NULL;
+    if (player->flags & PLAYER_HOLDING) {
+        for (entry = alife_place_list; entry; entry = entry->next) {
+            if (entry->kind == ALIFE_FRUIT && entry->task &&
+                entry->task == player_get(0)->held &&
+                !(entry->flags & ENTRY_HELD) && !entry->held) break;
+        }
+    }
+    item = market_poll(njDistanceP2P(&player->pos, &stall) < 48.0F &&
+                       !alife_paused && !stage_paused(), entry != NULL);
+    if (item < 0 || item > 3) return;
+    pos = player->pos;
+    pos.y += 9.0F;
+    pos.x += 6.0F * njCos(player->ang.y);
+    pos.z += 6.0F * njSin(player->ang.y);
+    if (item == 3) {
+        /* Accept only the player's own carried fruit, never an egg or pet. */
+        if (entry) {
+            if (!market_pay(item)) return;
+            task = entry->task;
+            player_drop_held(0);
+            alife_entry_remove(entry);
+            task_kill(task);
+            return;
+        }
+        market_result(4);
+        return;
+    }
+    if (item == 2) {
+        egg = chao_find_empty();
+        if (!egg || egg >= chao_get_records()+24 || alife_chao_count >= ALIFE_CHAO_FULL) {
+            market_result(3);
+            return;
+        }
+        if (!market_pay(item)) return;
+        egg->flags = 0;
+        chao_init_egg(egg);
+        task = alife_chao_create(egg);
+        if (!task) {
+            egg->type = CHAO_NOTHING;
+            market_pay(4); /* restore egg price */
+            market_result(3);
+            return;
+        }
+        egg->garden = alife_garden;
+        chao_set_id(egg, 0);
+        chao_list_add(alife_garden, egg);
+        task->work->pos = pos;
+    } else {
+        if (alife_fruit_count >= 10) {
+            market_result(3);
+            return;
+        }
+        if (!market_pay(item)) return;
+        alife_fruit_create(&pos, &speed, item ? 2 : 10);
+    }
+}
+#endif
+
 static void alife_destroy(struct task *task)
 {
+#ifdef SA3DS_MARKET
+    market_poll(0, 0);
+    ready = 0;
+#endif
 }
 
 static void alife_draw(struct task *task)
@@ -512,12 +635,27 @@ static void alife_step(struct task *task)
         break;
     case ALIFE_PLACE:
         garden_place_player();
+#ifdef SA3DS_MARKET
+        facing = player_work[0]->ang.y;
+        stall = player_work[0]->pos;
+        stall.x += 31.0F * njCos(facing) - 12.0F * njSin(facing);
+        stall.z += 12.0F * njCos(facing) + 31.0F * njSin(facing);
+        if (alife_garden == GARDEN_STATION_SQUARE && stage_get_entrance() == 0) {
+            stall.x = -12.0F;
+            stall.z = 86.0F;
+        }
+        /* The child tree looks toward the entrance at this heading. */
+        ready = 1;
+#endif
         chao_clear_carried();
         garden_set_character();
         garden_take_egg();
         work->mode++;
         break;
     case ALIFE_RUN:
+#ifdef SA3DS_MARKET
+        merchant_step();
+#endif
         entries_update();
         break;
     }

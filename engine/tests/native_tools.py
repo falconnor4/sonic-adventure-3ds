@@ -2566,6 +2566,7 @@ static int mounts;
 static int ended[2];
 /* room for a block more than a card's files hold */
 static uint8_t blocks[201 * 512];
+static uint8_t flash[256 * 512];
 static int complete(int32_t d, int32_t o, int32_t s, uint32_t p)
 {
     if (o == 1) {
@@ -2680,6 +2681,11 @@ int main(int argc, char **argv)
             printf("saved %d\n", (argv[i][4] ? buSaveExecFile : buSaveFile)(0, argv[i + 1], blocks,
                                                                             strtoul(argv[i + 2], NULL, 0), NULL, 0));
             i += 3;
+        } else if (!strcmp(argv[i], "vm-start")) {
+            printf("bytes %u\n", native_card_game(flash));
+        } else if (!strcmp(argv[i], "vm-save") && i + 1 < argc) {
+            flash[0] = (uint8_t)atoi(argv[++i]);
+            printf("stored %d\n", native_card_game_store(flash));
         } else if (!strcmp(argv[i], "rewrite") && i + 4 < argc) {
             /* rewrite NAME FIRST COUNT FILL: COUNT blocks over the game's from FIRST on, the nth bytes of FILL + n */
             fill_blocks(atoi(argv[i + 4]));
@@ -2891,6 +2897,25 @@ class Card(unittest.TestCase):
                                        'rewrite', 'SONICADV_SYS', '0', '1', '9', 'ended'),
                          ['saved -252', 'saved -247', 'saved -250', 'rewrote -256', 'rewrote -245', 'ended 20 -245'])
         self.assertEqual(self.path.read_bytes(), held)
+
+    def test_a_vmu_save_can_retry_without_replacing_other_files(self):
+        self.new_card()
+        self.assertEqual(self.commands('save-game', 'GAME', '2', '20', 'vm-start', 'fail', '1',
+                                       'vm-save', '99', 'load', 'GAME', '0', '2',
+                                       'save', 'OTHER', '1', '13', 'vm-save', '99', tool=self.stored),
+                         ['saved 0', 'bytes 1024', 'stored 0', 'loaded 0 20 21 238 238', 'saved 0', 'stored 1'])
+        self.assertEqual(self.commands('load', 'GAME', '0', '2', 'load', 'OTHER', '0', '1'),
+                         ['loaded 0 99 21 238 238', 'loaded 0 13 238 238 238'])
+
+    def test_a_vmu_retry_cannot_overwrite_a_newer_station_game(self):
+        self.new_card()
+        self.assertEqual(self.commands('save-game', 'GAME', '2', '20', 'vm-start',
+                                       'rewrite', 'GAME', '0', '1', '55', 'vm-save', '99',
+                                       'vm-start', 'delete', 'GAME', 'save-game', 'GAME', '2', '30',
+                                       'vm-save', '88'),
+                         ['saved 0', 'bytes 1024', 'rewrote 0', 'stored -1',
+                          'bytes 1024', 'deleted 0', 'saved 0', 'stored -1'])
+        self.assertEqual(self.commands('load', 'GAME', '0', '2'), ['loaded 0 30 31 238 238'])
 
     def test_a_deleted_file_gives_the_card_its_blocks_and_its_entry_back(self):
         before = self.new_card(('SONICADV_SYS', '10', '7'))

@@ -38,6 +38,12 @@ bool ninja_model(const std::vector<uint8_t> &file, uint32_t base,
 /* model in SA_FORMAT_MESH's form */
 void mesh_bytes(const Model &model, std::vector<uint8_t> &out);
 
+/* Convert an NJS_MODEL directly into SA_FORMAT_MESH bytes in one allocation
+ * without intermediate Model/Meshset vectors. */
+bool ninja_to_mesh_bytes(const std::vector<uint8_t> &file, uint32_t base,
+                         uint32_t offset, std::vector<uint8_t> &out,
+                         std::string &why);
+
 } // namespace pc
 
 #endif

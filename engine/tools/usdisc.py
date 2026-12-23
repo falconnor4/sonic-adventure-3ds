@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """the US release's English voices and text, for the PC and 3DS games: reads
-the US disc's .cue and its tracks, and writes, under OUT, SONICADV/EVENT_ADX_US.AFS
+the US disc's .cue or .gdi and its tracks, and writes, under OUT, SONICADV/EVENT_ADX_US.AFS
 as the disc holds it, SONICADV/VOICE_US.MAP, which takes each voice of the
 Japanese disc's EVENT_ADX.AFS to its place in the US archive, and under
-OUT/english/SONICADV/ the English message files, by the Japanese disc's names,
-and OUT/TEXT_EN.BIN, the English line of each Japanese line the game's code
+OUT/english/SONICADV/ the English message files and Chao Adventure for new VMU transfers,
+OUT/UI_EN.BIN, English graphics for the 3DS, and OUT/TEXT_EN.BIN, the English line of each Japanese line the game's code
 holds
 
 the US build numbers its voices apart from the Japanese 1.007 build: its
@@ -46,7 +46,7 @@ pair it alike. a line's leading \a or \t, which says how the game lays it
 out, is in neither: the game's own stays. the English takes no byte of 0x80
 or more, which the game's font reads as the first of two
 
-usage: usdisc.py US.cue JAPANESE_DISC OUT"""
+usage: usdisc.py US.cue|US.gdi JAPANESE_DISC OUT"""
 import collections
 import hashlib
 import os
@@ -101,6 +101,13 @@ def high_track(cue):
     track after the audio track that a GD-ROM's .cue sets between the two
     areas. a .cue gives no sectors, so it lies at HIGH"""
     folder = os.path.dirname(cue)
+    if cue.lower().endswith(".gdi"):
+        with open(cue, encoding="utf-8-sig") as descriptor:
+            for line in descriptor:
+                m = re.fullmatch(r'\d+\s+45000\s+4\s+2352\s+("[^"]+"|\S+)\s+0', line.strip())
+                if m:
+                    return Track(os.path.join(folder, m[1].strip('"')), HIGH)
+        sys.exit(f"{cue}: expected a raw 2352-byte data track at sector 45000 with offset 0")
     current, tracks = None, []
     for line in open(cue, encoding="latin1"):
         m = re.match(r'\s*FILE\s+"(.*)"', line)
@@ -154,6 +161,8 @@ class Disc:
         while size > 0:
             index, within = divmod(offset, 2048)
             chunk = self.track.sector(lba + index)[within:within + size]
+            if not chunk:
+                sys.exit(f"{name}: short disc read at byte {offset}")
             out += chunk
             offset += len(chunk)
             size -= len(chunk)
@@ -310,6 +319,23 @@ def prs(data):
         start = len(out) + offset
         for k in range(size):
             out.append(out[start + k])
+
+
+def chao_adventure(disc, out):
+    """The US disc uses the unsuffixed program for English. The garden
+    writes blocks 24 and 25 into the image, so check the layout first.
+    Leave installed VMU games alone, including any saved Chao."""
+    name = "SONICADV/SAMP_LCD.PRS"
+    if name not in disc.files:
+        return False
+    program = prs(disc.read(name, 0, disc.files[name][1]))
+    if (len(program) != 128 * 512 or program[0x1e0:0x1ec] != b"CHAO ACCEPT\0"
+            or struct.unpack_from("<H", program, 0x1ec)[0] != 24 * 512):
+        sys.exit(f"{name}: incompatible VMU layout")
+    path = os.path.join(out, "english", name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    disc.copy(name, path)
+    return True
 
 
 def bare(line):
@@ -495,6 +521,132 @@ def fnv(text):
     return h
 
 
+# Keep Japanese texture identifiers and layout. The US archives have extra
+# entries (including options the Japanese game does not implement).
+def mission_art(name):
+    stem = name[8:-4]
+    if stem.startswith("S_") and "MIN" in stem:
+        stem = "S_BOX" + stem[2:].replace("MINH", "5MIN")
+    elif stem in ("A_ATWI", "A_AFIN", "A_AHOT"):
+        stem = {"A_ATWI": "A_TWIN", "A_AFIN": "A_FIN", "A_AHOT": "A_HOT"}[stem]
+    elif re.fullmatch("G_[AB](FIN|EME|RED|HOT|WIN)", stem):
+        stage = stem[3:]
+        if stem[2] == "B":
+            stage = {"FIN": "SONICD", "EME": "FROG", "RED": "104",
+                     "HOT": "105", "WIN": "103"}[stage] + "RING"
+        stem = "G_" + stage
+    return "MISSION_" + stem + "_E.PVR"
+
+
+def ui_archive(raw):
+    """PVMs with names and global indices. Skip unrecognised archive layouts."""
+    if raw[:4] != b"PVMH":
+        return []
+    length, flags, count = struct.unpack_from("<IHH", raw, 4)
+    if flags != 0x109 or length + 8 < 12 + count * 34:
+        return []
+    at = 8 + length
+    textures = []
+    for i in range(count):
+        name, gbix = struct.unpack_from("<28sI", raw, 14 + 34 * i)
+        if raw[at:at+4] != b"PVRT":
+            return []
+        end = at + 8 + struct.unpack_from("<I", raw, at+4)[0]
+        textures.append((name.split(b"\0")[0].lower(), gbix, raw[at:end]))
+        at = end
+    return textures
+
+
+def ui_gpu(src, dst):
+    """Linear 16-bit PVR to the same 8x8 tile layout as texels_make16.
+    Keep small type sharp and preserve the Japanese sprite's UV bounds."""
+    fmt, layout, width, height = struct.unpack_from("<BBxxHH", src, 8)
+    w, h = struct.unpack_from("<HH", dst, 12)
+    if layout != 9 or fmt > 2 or w < 8 or h < 8 or w % 8 or h % 8:
+        return None
+    pixels = struct.unpack_from(f"<{width*height}H", src, 16)
+    # Alpha is the high bit/nibble on Dreamcast, low on PICA.
+    shift = (1, 0, 4)[fmt]
+    if shift:
+        pixels = [(p << shift & 65535) | (p >> (16-shift)) for p in pixels]
+    # Wider canvases often just contain extra transparent margins.
+    left, right, start = 0, width, 0
+    if width != w and shift:
+        used = [i % width for i, v in enumerate(pixels) if v & ((1 << shift)-1)]
+        if used:
+            left, right = min(used), max(used)+1
+            if left > 5:
+                start = max(0, (w - (right-left)) // 2)
+    span = min(w, right-left)
+    cols = [left + x*(right-left)//span for x in range(span)]
+    tiled = [0] * (w*h)
+    morton = [((i & 1) | ((i & 2) << 1) | ((i & 4) << 2)) for i in range(8)]
+    offsets = [64*(x//8) + morton[x%8] for x in range(start, start+span)]
+    for y in range(h):
+        row = (y*height//h)*width
+        gy = h-1-y
+        base = (gy//8)*8*w + 2*morton[gy%8]
+        for offset, col in zip(offsets, cols):
+            tiled[base+offset] = pixels[row+col]
+    return struct.pack(f"<HHI{w*h}H", w, h, (2, 3, 4)[fmt], *tiled)
+
+
+def english_ui(disc, japanese_disc, out):
+    """Optional 3DS UI pack: (Japanese file id, GBIX, offset, size) and
+    ready-to-upload English graphics. Never overwrite the disc or its index."""
+    folder = os.path.join(japanese_disc, "SONICADV")
+    entries = {}
+    cards = 0
+
+    def add(name, gbix, original, replacement):
+        if original == replacement or not gbix:
+            return
+        gpu = ui_gpu(replacement, original)
+        if gpu:
+            entries[fnv(("SONICADV/" + name).encode("ascii")), gbix] = gpu
+
+    for name in sorted(os.listdir(folder)):
+        if name.endswith(".PVR"):
+            mission = name.startswith("MISSION_")
+            source = mission_art(name) if mission else name[:-4] + "_E.PVR"
+        elif name.endswith(".PRS") and name.startswith((
+                "AVA_", "SCORE_", "TUTOMSG_", "TUTO_CMN", "B_CHNAM", "TX_CHNAM",
+                "CHAO_HYOUJI", "CON_REGULAR", "GAMEOVER")):
+            source = name[:-4] + "_E.PRS"
+        else:
+            continue
+        path = "SONICADV/" + source
+        if path not in disc.files:
+            continue
+        us = disc.read(path, 0, disc.files[path][1])
+        with open(os.path.join(folder, name), "rb") as inp:
+            jp = inp.read()
+        if name.endswith(".PVR"):
+            if jp[:4] == b"GBIX" and jp[16:20] == us[16:20] == b"PVRT":
+                before = len(entries)
+                add(name, struct.unpack_from("<I", jp, 8)[0], jp[16:], us[16:])
+                cards += int(mission and len(entries)>before)
+            continue
+        english = {n: p for n, _, p in ui_archive(prs(us))}
+        aliases = {b"b_kaisi": b"b_kaishi_e", b"b_fs_del": b"b_fs_del_e2",
+                   b"st_modoru_tx": b"st_modoru_e"}
+        for n, gbix, original in ui_archive(prs(jp)):
+            replacement = english.get(aliases.get(n, n+b"_e"), english.get(n))
+            if replacement:
+                add(name, gbix, original, replacement)
+    path = os.path.join(out, "UI_EN.BIN")
+    offset = 8 + 16*len(entries)
+    with open(path+".tmp", "wb") as f:
+        f.write(struct.pack("<4sI", b"SAE1", len(entries)))
+        for (file_id, gbix), data in entries.items():
+            f.write(struct.pack("<IIII", file_id, gbix, offset, len(data)))
+            offset += len(data)
+        for data in entries.values():
+            f.write(data)
+    os.replace(path+".tmp", path)
+    print(f"usdisc: {cards} English mission cards, {len(entries)-cards} other UI textures")
+
+
 def main():
     if len(sys.argv) != 4:
         sys.exit(__doc__)
@@ -522,6 +674,9 @@ def main():
     os.replace(path + ".tmp", path)
     exact = sum(1 for i, j in enumerate(found) if j != NONE and japanese[i][0] == us[j][0])
     near = sum(1 for j in found if j != NONE) - exact
+    if chao_adventure(disc, out):
+        print("usdisc: English Chao Adventure for new VMU transfers")
+    english_ui(disc, japanese_disc, out)
     written = messages(disc, out)
     print(f"usdisc: {written} message files in English")
     lines, placed = code_text(disc, japanese_disc, out)

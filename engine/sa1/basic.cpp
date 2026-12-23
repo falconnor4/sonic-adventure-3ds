@@ -205,4 +205,215 @@ void mesh_bytes(const Model &model, std::vector<uint8_t> &out)
     }
 }
 
+bool ninja_to_mesh_bytes(const std::vector<uint8_t> &file, uint32_t base,
+                         uint32_t offset, std::vector<uint8_t> &out,
+                         std::string &why)
+{
+    Reader r{{file.data(), static_cast<uint32_t>(file.size())}, base};
+    Bytes &b = r.b;
+    uint32_t points = r.at(b.u32(offset + MODEL_POINTS));
+    uint32_t normals_address = b.u32(offset + MODEL_NORMALS);
+    uint32_t count = b.u32(offset + MODEL_COUNT);
+    uint32_t meshsets = r.at(b.u32(offset + MODEL_MESHSETS));
+    uint32_t meshset_count = b.u16(offset + MODEL_MESHSET_COUNT);
+    uint32_t materials = b.u16(offset + MODEL_MATERIAL_COUNT);
+
+    if (!b.ok || count > MOST_POINTS || points >= b.size || meshsets >= b.size) {
+        why = "a model whose points or meshsets leave its file";
+        return false;
+    }
+    if (count * 12 > b.size - points) {
+        why = "a model that runs past its file";
+        return false;
+    }
+    uint32_t normals = 0;
+    if (normals_address != 0) {
+        normals = r.at(normals_address);
+        if (normals > b.size || count * 12 > b.size - normals) {
+            why = "a model that runs past its file";
+            return false;
+        }
+    }
+    if (meshset_count * MESHSET_SIZE > b.size - meshsets) {
+        why = "a model that runs past its file";
+        return false;
+    }
+
+    struct SetPlan {
+        uint32_t meshes;
+        uint32_t uvs;
+        uint32_t polygons;
+        uint32_t out_corners;
+        uint16_t material;
+        uint8_t poly_size;
+        uint8_t has_uv;
+    };
+    SetPlan stack_plans[128];
+    std::vector<SetPlan> heap_plans;
+    SetPlan *plans = stack_plans;
+
+    if (meshset_count > 128) {
+        heap_plans.resize(meshset_count);
+        plans = heap_plans.data();
+    }
+
+    size_t total = sizeof(sa_mesh) + static_cast<size_t>(count) * 12 +
+                   (normals_address != 0 ? static_cast<size_t>(count) * 12 : 0);
+
+    for (uint32_t m = 0; m < meshset_count; m++) {
+        uint32_t set = meshsets + m * MESHSET_SIZE;
+        uint32_t type = b.u16(set + MESHSET_TYPE);
+        uint32_t polygons = b.u16(set + MESHSET_COUNT);
+        uint32_t meshes = r.at(b.u32(set + MESHSET_MESHES));
+        uint32_t uv_address = b.u32(set + MESHSET_UV);
+        bool has_uv = uv_address != 0;
+        uint32_t uvs = has_uv ? r.at(uv_address) : 0;
+        uint32_t psize = type >> MESHSET_TYPE_SHIFT == 0   ? 3
+                         : type >> MESHSET_TYPE_SHIFT == 1 ? 4
+                                                           : 0;
+        uint32_t mat = type & MATERIAL_ID;
+        uint32_t at = meshes;
+        uint32_t in_corners = 0;
+        uint32_t out_corners = 0;
+
+        for (uint32_t p = 0; p < polygons && b.ok; p++) {
+            uint32_t n = psize;
+
+            if (n == 0) {
+                uint32_t head = b.u16(at);
+
+                n = head & STRIP_COUNT;
+                at += 2;
+            }
+            if (at > b.size || n * 2 > b.size - at) {
+                b.ok = false;
+                break;
+            }
+            at += n * 2;
+            in_corners += n;
+            if (n >= 3) {
+                out_corners += (n - 2) * 3;
+            }
+        }
+        if (!b.ok || (has_uv && (uvs > b.size || in_corners * 4 > b.size - uvs))) {
+            why = "a model that runs past its file";
+            return false;
+        }
+        materials = std::max(materials, mat + 1);
+        plans[m] = SetPlan{meshes, uvs, polygons, out_corners, static_cast<uint16_t>(mat),
+                           static_cast<uint8_t>(psize), static_cast<uint8_t>(has_uv ? 1 : 0)};
+        size_t corner_bytes = (static_cast<size_t>(out_corners) * 2 + 3) & ~size_t{3};
+
+        total += sizeof(sa_meshset) + corner_bytes +
+                 (has_uv && out_corners != 0 ? static_cast<size_t>(out_corners) * 8 : 0);
+    }
+
+    out.resize(total);
+    uint8_t *dst = out.data();
+    sa_mesh head{};
+
+    head.points = count;
+    head.normals = normals_address != 0 ? count : 0;
+    head.meshsets = meshset_count;
+    head.materials = materials;
+    memcpy(dst, &head, sizeof head);
+    size_t pos = sizeof head;
+    if (count != 0) {
+        memcpy(dst + pos, file.data() + points, count * 12);
+        pos += count * 12;
+        if (normals_address != 0) {
+            memcpy(dst + pos, file.data() + normals, count * 12);
+            pos += count * 12;
+        }
+    }
+
+    const uint8_t *src = file.data();
+
+    for (uint32_t m = 0; m < meshset_count; m++) {
+        const SetPlan &pl = plans[m];
+        sa_meshset s{};
+        size_t corner_bytes = (static_cast<size_t>(pl.out_corners) * 2 + 3) & ~size_t{3};
+        bool write_uv = pl.has_uv != 0 && pl.out_corners != 0;
+
+        s.material = pl.material;
+        s.flags = write_uv ? SA_MESHSET_UV : 0;
+        s.corners = pl.out_corners;
+        memcpy(dst + pos, &s, sizeof s);
+        pos += sizeof s;
+        if (corner_bytes != 0) {
+            /* Zero the trailing 2 pad bytes if corner count is odd. */
+            if (pl.out_corners & 1U) {
+                dst[pos + corner_bytes - 2] = 0;
+                dst[pos + corner_bytes - 1] = 0;
+            }
+        }
+        auto *dst_c = reinterpret_cast<uint16_t *>(dst + pos);
+        auto *dst_uv = reinterpret_cast<float *>(dst + pos + corner_bytes);
+        uint32_t at = pl.meshes;
+        uint32_t in_corner = 0;
+        uint32_t out_c = 0;
+
+        for (uint32_t p = 0; p < pl.polygons; p++) {
+            uint32_t n = pl.poly_size;
+            bool reversed = false;
+
+            if (n == 0) {
+                uint16_t h;
+
+                memcpy(&h, src + at, 2);
+                n = h & STRIP_COUNT;
+                reversed = (h & STRIP_REVERSED) != 0;
+                at += 2;
+            }
+            const uint8_t *sbytes = src + at;
+            const uint8_t *ubytes = pl.has_uv ? src + pl.uvs + in_corner * 4 : nullptr;
+
+            for (uint32_t k = 0; k < n; k++) {
+                uint16_t idx;
+
+                memcpy(&idx, sbytes + k * 2, 2);
+                if (idx >= count) {
+                    why = "a polygon past the model's points";
+                    return false;
+                }
+            }
+            for (uint32_t i = 0; i + 2 < n; i++) {
+                bool flip = ((i & 1) != 0) != reversed;
+                uint32_t c0 = flip ? i + 1 : i;
+                uint32_t c1 = flip ? i : i + 1;
+                uint32_t c2 = i + 2;
+                uint16_t i0, i1, i2;
+
+                memcpy(&i0, sbytes + c0 * 2, 2);
+                memcpy(&i1, sbytes + c1 * 2, 2);
+                memcpy(&i2, sbytes + c2 * 2, 2);
+                dst_c[out_c + 0] = i0;
+                dst_c[out_c + 1] = i1;
+                dst_c[out_c + 2] = i2;
+                if (write_uv) {
+                    int16_t u0, v0, u1, v1, u2, v2;
+
+                    memcpy(&u0, ubytes + c0 * 4, 2);
+                    memcpy(&v0, ubytes + c0 * 4 + 2, 2);
+                    memcpy(&u1, ubytes + c1 * 4, 2);
+                    memcpy(&v1, ubytes + c1 * 4 + 2, 2);
+                    memcpy(&u2, ubytes + c2 * 4, 2);
+                    memcpy(&v2, ubytes + c2 * 4 + 2, 2);
+                    dst_uv[out_c * 2 + 0] = static_cast<float>(u0) * INV_255;
+                    dst_uv[out_c * 2 + 1] = static_cast<float>(v0) * INV_255;
+                    dst_uv[out_c * 2 + 2] = static_cast<float>(u1) * INV_255;
+                    dst_uv[out_c * 2 + 3] = static_cast<float>(v1) * INV_255;
+                    dst_uv[out_c * 2 + 4] = static_cast<float>(u2) * INV_255;
+                    dst_uv[out_c * 2 + 5] = static_cast<float>(v2) * INV_255;
+                }
+                out_c += 3;
+            }
+            at += n * 2;
+            in_corner += n;
+        }
+        pos += corner_bytes + (write_uv ? static_cast<size_t>(pl.out_corners) * 8 : 0);
+    }
+    return true;
+}
+
 } // namespace pc

@@ -25,7 +25,9 @@ struct Vertex {
     float at[3];
     float uv[2];
     uint32_t base;
+#ifndef SA_3DS
     uint32_t offset;
+#endif
 };
 
 /* the batch's flags the shaders read. the fog mode, an SA_FOG_ value, takes
@@ -60,6 +62,12 @@ constexpr uint32_t BATCH_RESIDENT = 8192;
  * makes from each point's normal turned into view space, as Scene::placed
  * makes env_ */
 constexpr uint32_t BATCH_ENV = 16384;
+/* the 3DS's: a resident batch under SA_MAT_WHITE whose point color is white
+ * (lit shader's primary color) instead of the palette texture */
+constexpr uint32_t BATCH_WHITE = 32768;
+/* the 3DS's: an opaque Z-buffered batch whose binary (0/255) texture alpha is
+ * tested in hardware instead of CPU blend-sorted */
+constexpr uint32_t BATCH_CUTOUT = 65536;
 
 /* how a batch samples its texture. the low two bits hold an SA_FILTER_
  * value. SAMPLE_ADJUST holds the mipmap's D adjust as a material's mip_bias

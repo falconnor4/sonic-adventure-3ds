@@ -105,9 +105,6 @@ kmGetFreeTextureMem                  function     *        Kamui's free texture 
 adxpd_internal_error                 zeros        *        the ADX decoder's error flag, which the stream's step clears where it finds it set. sdk/sofdec/adx_xpnd.c defines it, and the adapter plays the streams in its place (engine/sa1/sound.c), so nothing sets it
 # The pads and the VMU's screen
 pdGetPeripheral                      function     *        reads a port's pad. card.c reads port A's as it loads a stage's lights, and drops what it gets (src/save/card.c)
-pdVmsLcdIsReady                      function     *        asks whether a port's memory card has a screen. 0 is that it has none, so the game draws no VMU picture (src/vmu/screen.c)
-pdLcdGetDirection                    function     *        the way that screen faces, which vmu_write reads for a screen that is ready alone (src/vmu/draw.c)
-pdVmsLcdWrite1                       function     *        writes a picture to a VMU's screen. vmu_write writes to a screen that is ready, and none is (src/vmu/draw.c)
 # The disc's drive and the SH-4's caches
 gdFsReqDrvStat                       function     *        asks the drive for its state anew, where loader_poll_drive finds the tray open or the drive busy (src/system/loader.c). The shim's drive is always at rest (engine/native/gdfs.c)
 syCacheOCWB                          function     *        writes the operand cache's lines back to RAM, over a program loader.c has just decompressed (src/system/loader.c). A host's code reads what its stores wrote

@@ -159,6 +159,30 @@ void sa3ds_screenshot(void)
         fwrite(row, 1, sizeof row, out);
     }
     fclose(out);
+    /* and the bottom screen, 320 by 240, as its own BMP beside it, where its
+     * framebuffer holds the same bytes */
+    {
+        static const uint8_t bottom_head[54] = {
+            'B', 'M', 0x36, 0x84, 0x03, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0,
+            0x40, 0x01, 0, 0, 0xf0, 0, 0, 0, 1, 0, 24, 0, 0, 0, 0, 0,
+            0, 0x84, 0x03, 0, 0x13, 0x0b, 0, 0, 0x13, 0x0b, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0};
+        const u8 *bfb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &w, &h);
+
+        if (bfb && w == 240 && h == 320 && gfxGetScreenFormat(GFX_BOTTOM) == GSP_BGR8_OES) {
+            snprintf(path, sizeof path, ROOT "/shots/%06lu-bottom.bmp", native_vsyncs);
+            if ((out = fopen(path, "wb")) != NULL) {
+                fwrite(bottom_head, 1, sizeof bottom_head, out);
+                for (int r = 0; r < 240; r++) {
+                    for (int x = 0; x < 320; x++) {
+                        memcpy(&row[x * 3], &bfb[(x * 240 + r) * 3], 3);
+                    }
+                    fwrite(row, 1, 320 * 3, out);
+                }
+                fclose(out);
+            }
+        }
+    }
     sa_3ds_snapshot_info info;
 
     if (sa_3ds_snapshot(native_engine, &info)) {
@@ -569,6 +593,18 @@ static void read_settings(void)
             extern int sa3ds_resident;
 
             sa3ds_resident = n != 0;
+        } else if (strncmp(line, "hud bottom", 10) == 0) {
+            extern int sa3ds_hud_bottom;
+
+            sa3ds_hud_bottom = 1;
+        } else if (sscanf(line, "gardentab %d", &n) == 1) {
+            extern void sa3ds_garden_tab(int tab);
+
+            sa3ds_garden_tab(n);
+        } else if (sscanf(line, "hudscale %d", &n) == 1) {
+            extern int sa3ds_hud_scale;
+
+            sa3ds_hud_scale = n < 30 ? 30 : n > 100 ? 100 : n;
         } else if (sscanf(line, "aa %d", &n) == 1) {
             extern int sa3ds_antialias;
 

@@ -73,8 +73,10 @@ void port_stop(const char *what, const char *name, Uint32 number)
  * stays 3/4, and black bands cover its sides. each 2D draw squeezes about
  * the middle, whatever port_wide_anchor and port_wide_cover say */
 
-/* both aspects' value under 16:9 */
+/* The wide window and its projection use the same horizontal scale. */
+#ifndef WIDE_ASPECT
 #define WIDE_ASPECT 0.75F
+#endif
 /* x as the 2D draws squeeze it: about the pivot, or the middle under
  * pillarbox */
 Float port_wide_x(Float x);

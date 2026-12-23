@@ -638,24 +638,24 @@ native: $(NATIVE)/census.txt $(NATIVE)/run.txt $(NATIVE)/stripped.txt $(NATIVE)/
 		"$$(grep -m 1 "$(NATIVE_UNREAD)" $(NATIVE)/run.txt)"; exit 1; }
 
 # The US release's English voices and text, where orig-us/ holds the US
-# disc's .cue and its tracks: usdisc.py writes its voices' archive, the map
+# disc's .cue or .gdi and its tracks: usdisc.py writes its voices' archive, the map
 # from the Japanese disc's voices to it, and the English message files under
 # build/us/, which the game reads beside the disc. A .cue's name may hold spaces, so make asks only whether one is
 # there, and the recipe finds it. Without one the game plays the Japanese
 # voices alone
 US_DIR    := build/us
 US_VOICES := $(US_DIR)/SONICADV/VOICE_US.MAP
-US_FOUND  := $(shell find orig-us/ -maxdepth 1 -iname '*.cue' 2> /dev/null | head -n 1)
+US_FOUND  := $(shell find orig-us/ -maxdepth 1 \( -iname '*.cue' -o -iname '*.gdi' \) 2> /dev/null | head -n 1)
 $(NATIVE)/obj/engine/native/runner.o: NATIVE_HOST_CFLAGS += -DNATIVE_BUILD_US='"$(abspath $(US_DIR))"'
 $(US_VOICES): engine/tools/usdisc.py $(NATIVE_DISC)/SONICADV/EVENT_ADX.AFS
 	@$(call status,usdisc,$@)
-	$(Q)cue=$$(find orig-us/ -maxdepth 1 -iname '*.cue' | head -n 1) && [ -n "$$cue" ] || \
-		{ echo "$@: orig-us/ holds no .cue of the US release"; exit 1; }; \
+	$(Q)cue=$$(find orig-us/ -maxdepth 1 \( -iname '*.cue' -o -iname '*.gdi' \) | head -n 1) && [ -n "$$cue" ] || \
+		{ echo "$@: orig-us/ holds no .cue or .gdi of the US release"; exit 1; }; \
 		python3 -I engine/tools/usdisc.py "$$cue" $(NATIVE_DISC) $(US_DIR)
 ifneq ($(US_FOUND),)
 pc: $(US_VOICES)
 endif
-# It writes the US release's English voices and text from orig-us/'s .cue, in build/us/
+# It writes the US release's English voices and text from orig-us/'s .cue or .gdi, in build/us/
 us: $(US_VOICES)
 
 # The PC game, play, from the disc: the Makefile's rules write

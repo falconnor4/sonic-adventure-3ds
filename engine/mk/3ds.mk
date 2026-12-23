@@ -122,7 +122,10 @@ $(3DS_TREE)/overlaid.txt: engine/tools/marks.py engine/tools/rambase.py engine/d
 # the sources whose include paths the slice adds to their own: model.c finds
 # SA1's layer by name, and the split frame and the frame's end find the core's
 $(3DS_DIR)/obj/src/draw/model.o: private 3DS_DEFS += -Iengine -I$(ENGINE_INCLUDE) -Iengine/sa1 -I.
-$(3DS_DIR)/obj/src/system/pace.o: private 3DS_DEFS += -I$(ENGINE_INCLUDE) -I.
+# 640x480 to 400x240: scale horizontal offsets by (4/3)/(5/3), for culling and drawing.
+$(3DS_DIR)/obj/modules/al_main/alife.o $(3DS_DIR)/obj/src/hud/hud.o: private 3DS_DEFS += -DSA3DS_MARKET
+$(3DS_DIR)/obj/src/camera/camera.o: private 3DS_DEFS += -DSA3DS_TOUCH_CAMERA
+$(3DS_DIR)/obj/src/system/pace.o: private 3DS_DEFS += -I$(ENGINE_INCLUDE) -I. -DWIDE_ASPECT=0.8F
 $(3DS_DIR)/obj/src/system/present.o: private 3DS_DEFS += -I$(ENGINE_INCLUDE) -I.
 # the game's main links as sa1_main where the engine's runner is the program's
 $(3DS_DIR)/obj/src/main.o: private 3DS_DEFS += -Dmain=sa1_main

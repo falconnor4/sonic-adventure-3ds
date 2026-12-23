@@ -92,6 +92,24 @@ there, and else the SD card's `sa3ds/disc/`, as the `.3dsx` does.
 
 ## Running it
 
+The 3DS wide projection uses the top screen's 5:3 aspect. For a 640 by
+480 source projected to 400 by 240, the horizontal scale is 0.8, so each
+axis maps to half a physical pixel per source pixel. The same scale drives
+visibility tests. The demo and recording rules still select the 4:3 window.
+
+To add English, put a US disc descriptor and its tracks under `orig-us/`
+and run `make us`. The importer accepts a CUE or a GDI with a raw 2352-byte
+data track starting at sector 45000 and offset zero. Copy `build/us/` to
+`sa3ds/us/` for SD builds. The CIA build includes it beside the disc.
+English voices and text default on with these files. Unmatched lines keep
+the original audio or text. New VMU game transfers use the English
+`SAMP_LCD.PRS` when available. An existing VMU game keeps its language.
+
+In the Chao Garden, tap the VMU display to switch between the tinted LCD and black-and-white
+Digital palettes. The choice lives in `sa3ds/vmu-display.txt`, separately
+from the memory card. In VMU GAME, press A+B to start Chao Adventure and
+hold SELECT for MODE to save and exit.
+
 The SD card holds:
 
 | Path | What |
@@ -107,6 +125,8 @@ The SD card holds:
 
 | Line | Does |
 |---|---|
+| `voices japanese` | use the original voices even with the US files present |
+| `text japanese` | use the original text and VMU program for new transfers |
 | `stage N` and `act N` | begin that act as the opening ends, as the PC's `make play` does (`stage 1` `act 0` is Emerald Coast) |
 | `keys PATH` | play a script of keys, as the PC's `--keys` does |
 | `keyclock frames` | time the script of keys by the game's frames (each counts its interval's vsyncs) in place of the vsyncs as they pass, so a frame that runs late, as on an Old 3DS or while a screenshot writes, moves no later line. Scripts recorded under one clock replay only under the same clock. Under Azahar, runs with the same settings replay bit for bit (Sonic's position matched over 1,300 frames in four Emerald Coast runs) when nothing writes to the SD card during play. A screenshot or other file write mid-run, or Azahar's Old 3DS mode in place of the New, can change one float result by its last bit, and the paths then part (the Old 3DS run of `ec1_route.keys` ends beside the hotel, the New 3DS run on the second beach). A trace of every game function's entry and exit found the first such result in `_in_atans`, under `pad_read_sticks`: the same operands and the same FPSCR gave a different quotient, so the difference lies in the emulation, not the game's state. Take benchmark screenshots only at the end of a run, and compare timings within one emulated model |
@@ -601,3 +621,44 @@ nix build --no-link --print-out-paths github:bandithedoge/devkitNix#devkitARM
 and links `tools/devkitpro` to the output's `opt/devkitpro`, keeping the store
 path in `tools/devkitpro.txt`. `DEVKITPRO` names the tree, and defaults to that
 link.
+
+## Touch camera
+
+In normal follow views, slide left or right to orbit and up or down to
+raise or lower the camera. Hold L before touching and drag up to zoom in
+or down to zoom out. Double-tap near the same spot within 300 ms to reset
+behind the player. Move to resume following after a short hold. The usual
+shoulder controls remain available without touch. The VMU and Chao Adventure
+are exclusive to the Chao Garden. Tap the VMU there to switch display modes.
+
+Optional lines in /sa3ds/settings.txt, read at startup (defaults shown):
+
+    touchcamera 1
+    camsensitivity 100
+    caminvertx 0
+    caminverty 0
+
+Use 0 to disable touch camera, 25–200 for sensitivity, and 1 to invert an
+orbit axis. Scripted, fixed, boss and demo cameras keep their original controls.
+
+## Garden Black Market (experimental)
+
+In a Chao Garden, stay near the merchant by the entrance and tap SHOP.
+Choose Buy or Sell, then confirm. Use touch or D-pad up and down, A to select and B to back out. Leave the shop to pick up fruit.
+GARDEN FRUIT costs 10 rings, SPECIAL FRUIT 20 and a regular egg 100.
+Carry a fruit to sell it for 5 rings. Pets and eggs cannot be sold.
+Purchased fruit drops near the player. The garden's normal saving rules
+apply to an egg. Leave the garden normally so it can save.
+
+The action-stage results screen credits the rings you finish with.
+All characters on this SD installation share a separate wallet. Back up
+/sa3ds/rings0.dat and /sa3ds/rings1.dat together with your card. Wallet
+changes are written immediately, so quitting without saving the garden
+can lose an item without undoing its cost. There is no DX data dependency.
+The merchant is a display-only child Chao using the garden model.
+
+### English mission cards and menus
+The US disc importer (make us) now also creates UI_EN.BIN. Keep it in
+/sa3ds/us/ alongside TEXT_EN.BIN. The pack covers mission cards and selected
+menu, stage, tutorial and results graphics. Unmatched images stay Japanese.
+Use text japanese in /sa3ds/settings.txt for the original graphics and text.

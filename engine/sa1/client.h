@@ -125,6 +125,9 @@ public:
     /* romfs:/textures.gpu, each place of pvrs's index as the GPU reads it,
      * and its table (engine/3ds/texels.h) */
     FILE *gpu_pack = nullptr;
+    FILE *ui_pack = nullptr;
+    struct UiEntry { uint32_t place, offset, bytes; };
+    std::vector<UiEntry> ui_entries;
     std::vector<uint32_t> gpu_offsets, gpu_bytes;
     /* the pack's bytes read last, from window_at: a PVM's textures lie
      * together in the pack, and one read of the window serves the run of
@@ -148,6 +151,29 @@ public:
     std::vector<sa_handle> stale; /* released, not yet tried by a draw */
     std::set<uint32_t> shades_given; /* in the open picture */
     std::set<uint32_t> scene_shades; /* given to the open scene */
+    /* Fast direct-mapped lookup caches to avoid per-draw red-black tree walks. */
+    static constexpr uint32_t MESH_CACHE_BITS = 10;
+    static constexpr uint32_t MESH_CACHE_SIZE = 1U << MESH_CACHE_BITS;
+    static constexpr uint32_t MAT_CACHE_BITS = 10;
+    static constexpr uint32_t MAT_CACHE_SIZE = 1U << MAT_CACHE_BITS;
+    static constexpr uint32_t TEX_CACHE_BITS = 9;
+    static constexpr uint32_t TEX_CACHE_SIZE = 1U << TEX_CACHE_BITS;
+    struct MeshSlot {
+        uint32_t id = SA_CAP_NONE;
+        Mesh *mesh = nullptr;
+    };
+    struct HandleSlot {
+        uint32_t id = SA_CAP_NONE;
+        sa_handle handle = SA_NULL;
+    };
+    MeshSlot mesh_cache[MESH_CACHE_SIZE];
+    HandleSlot mat_cache[MAT_CACHE_SIZE];
+    HandleSlot tex_cache[TEX_CACHE_SIZE];
+    uint32_t shade_seen[256] = {};
+    uint32_t shade_seen_count = 0;
+    uint32_t last_shade_id = SA_CAP_NONE;
+    std::vector<sa_point> tri_scratch;
+    void clear_caches();
     bool in_scene = false; /* between SA_CAP_SCENE and SA_CAP_SCENE_END */
     Scenes scenes;
     uint32_t births = 0;

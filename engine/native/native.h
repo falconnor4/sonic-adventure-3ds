@@ -110,6 +110,9 @@ extern void (*native_pad_read)(void *pad);
  * call of 0 ms only answers. native_play_open sets it beside
  * native_pad_read */
 extern int (*native_rumble)(uint32_t strength, uint32_t ms, uint32_t fade_ms);
+/* the first pad's VMU screen, where the host shows one: each picture the game
+ * writes, 192 bytes (lcd.c). NULL holds no VMU */
+extern void (*native_vmu_show)(const uint8_t *bitmap);
 /* name, open to read, in the game's current directory on the disc, or null.
  * its case doesn't count, as for gdFsOpen */
 FILE *native_disc_file(const char *name);
@@ -310,6 +313,11 @@ void native_address32(void *object, unsigned long size, int mark,
 /* the memory card's image at path, made where no file is there, which a run
  * reads and writes */
 void native_card_open(const char *path);
+/* the card's mini-game for a VMU to run, and its blocks back once it wrote
+ * them (card.c) */
+uint32_t native_card_game(uint8_t *out);
+/* 1 saved, 0 retryable, -1 if the card no longer holds the same game. */
+int native_card_game_store(const uint8_t *image);
 /* the engine whose storage holds the card: play.c's, or null in a run
  * without one. card.c then reads and writes the file itself */
 extern struct sa_engine *native_card_engine;

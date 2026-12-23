@@ -211,42 +211,89 @@ static int movie_open(struct player *p, const char *name)
         return 0;
     }
     file = native_disc_file(name);
-    uint8_t *bytes;
     long size;
-    size_t adx_bytes = 0, adx_room = 1 << 20;
+    size_t adx_bytes = 0, adx_room = 256U << 10;
     plm_buffer_t *in, *video;
     plm_demux_t *demux;
     plm_packet_t *packet;
 
     if (!file || fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0 ||
-        fseek(file, 0, SEEK_SET) != 0 || !(bytes = malloc((size_t)size))) {
+        fseek(file, 0, SEEK_SET) != 0) {
         if (file) {
             fclose(file);
         }
         return 0;
     }
-    if (fread(bytes, 1, (size_t)size, file) != (size_t)size) {
-        size = 0;
+#ifdef SA_3DS
+    /* Large unsplit SFDs (e.g. SAH448_6.SFD, 47 MB) cannot fit in the Old 3DS
+     * heap; reject cleanly before allocating demux buffers. */
+    if ((size_t)size > (8U << 20)) {
+        fclose(file);
+        return 0;
     }
-    fclose(file);
-    in = plm_buffer_create_with_memory(bytes, (size_t)size, 0);
+#endif
+    in = plm_buffer_create_with_file(file, 1);
+    if (!in) {
+        fclose(file);
+        return 0;
+    }
     demux = plm_demux_create(in, 1);
-    video = plm_buffer_create_for_appending((size_t)size);
+    if (!demux) {
+        plm_buffer_destroy(in);
+        return 0;
+    }
+    video = plm_buffer_create_for_appending((size_t)size > (512U << 10) ? (size_t)size / 2U : (size_t)size);
     p->adx = malloc(adx_room);
+    if (!video || !p->adx) {
+        plm_demux_destroy(demux);
+        if (video) {
+            plm_buffer_destroy(video);
+        }
+        free(p->adx);
+        p->adx = NULL;
+        return 0;
+    }
     while ((packet = plm_demux_decode(demux))) {
         if (packet->type == PLM_DEMUX_PACKET_VIDEO_1) {
             plm_buffer_write(video, packet->data, packet->length);
         } else if (packet->type == PLM_DEMUX_PACKET_AUDIO_1) {
             if (adx_bytes + packet->length > adx_room) {
-                adx_room = 2 * (adx_bytes + packet->length);
-                p->adx = realloc(p->adx, adx_room);
+                size_t next = adx_bytes + packet->length;
+                size_t grown = adx_room + adx_room / 2U;
+                size_t target = grown > next ? grown : next + (64U << 10);
+                uint8_t *more = realloc(p->adx, target);
+
+                if (!more) {
+                    free(p->adx);
+                    p->adx = NULL;
+                    adx_room = 0;
+                    continue;
+                }
+                p->adx = more;
+                adx_room = target;
             }
-            memcpy(p->adx + adx_bytes, packet->data, packet->length);
-            adx_bytes += packet->length;
+            if (p->adx) {
+                memcpy(p->adx + adx_bytes, packet->data, packet->length);
+                adx_bytes += packet->length;
+            }
         }
     }
     plm_demux_destroy(demux);
-    free(bytes);
+    if (video->bytes && video->length > 0 && video->length < video->capacity) {
+        uint8_t *tight = realloc(video->bytes, video->length);
+
+        if (tight) {
+            video->bytes = tight;
+            video->capacity = video->length;
+        }
+    }
+    if (p->adx && adx_bytes > 0 && adx_bytes < adx_room) {
+        uint8_t *tight = realloc(p->adx, adx_bytes);
+
+        if (tight) {
+            p->adx = tight;
+        }
+    }
     plm_buffer_signal_end(video);
     /* a picture's start code, 0 0 1 0, begins each picture */
     p->pictures = 0;
@@ -255,8 +302,8 @@ static int movie_open(struct player *p, const char *name)
                        video->bytes[i + 2] == 1 && video->bytes[i + 3] == 0;
     }
     p->video = plm_video_create_with_buffer(video, 1);
-    p->rate = plm_video_get_framerate(p->video);
-    if (!sa1_adx_whole(p->adx, adx_bytes)) {
+    p->rate = p->video ? plm_video_get_framerate(p->video) : 0.0;
+    if (!p->adx || !sa1_adx_whole(p->adx, adx_bytes)) {
         free(p->adx);
         p->adx = NULL;
     }
