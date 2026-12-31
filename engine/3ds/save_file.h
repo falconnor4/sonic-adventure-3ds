@@ -4,60 +4,88 @@
 
 #include <errno.h>
 #include <stdio.h>
-#include <string>
 #include <sys/stat.h>
 
 namespace sa3ds_save {
 
-/* A missing destination with a previous file means the second rename
- * never completed. Restore it before the loader can format a new card. */
+inline bool make_path(char *out, size_t cap, const char *name, const char *suffix)
+{
+    int n = snprintf(out, cap, "%s%s", name, suffix);
+    return n > 0 && static_cast<size_t>(n) < cap;
+}
+
+/* A missing or zero-byte destination with a non-empty previous file means the
+ * last save was interrupted before rename/flush completed. Restore it before
+ * the loader can treat the card as corrupt or format a new card. */
 inline bool recover(const char *name)
 {
-    struct stat st;
+    struct stat st, prev_st;
+    char previous[320];
+    bool has_prev = make_path(previous, sizeof previous, name, ".sa3ds-prev") &&
+                    stat(previous, &prev_st) == 0 && S_ISREG(prev_st.st_mode) &&
+                    prev_st.st_size > 0;
 
     if (stat(name, &st) == 0) {
-        return S_ISREG(st.st_mode);
+        if (!S_ISREG(st.st_mode)) {
+            return false;
+        }
+        if (st.st_size == 0 && has_prev) {
+            remove(name);
+            return rename(previous, name) == 0;
+        }
+        return true;
     }
     if (errno != ENOENT) {
         return false;
     }
-    std::string previous = std::string(name) + ".sa3ds-prev";
-
-    if (stat(previous.c_str(), &st) != 0) {
-        return errno == ENOENT;
+    if (!has_prev) {
+        return true;
     }
-    return S_ISREG(st.st_mode) && rename(previous.c_str(), name) == 0;
+    return rename(previous, name) == 0;
 }
 
-/* fresh has already been written and closed successfully. */
+/* fresh has already been written, fsynced, and closed successfully. */
 inline bool install(const char *name, const char *fresh)
 {
     if (!recover(name)) {
+        remove(fresh);
         return false;
     }
     struct stat st;
     if (stat(name, &st) != 0) {
-        return errno == ENOENT && rename(fresh, name) == 0;
+        if (errno == ENOENT && rename(fresh, name) == 0) {
+            return true;
+        }
+        remove(fresh);
+        return false;
     }
-    std::string previous = std::string(name) + ".sa3ds-prev";
+    char previous[320];
+    if (!make_path(previous, sizeof previous, name, ".sa3ds-prev")) {
+        remove(fresh);
+        return false;
+    }
 
     /* A completed save can leave the previous file behind on power loss. */
-    if (stat(previous.c_str(), &st) == 0) {
-        if (!S_ISREG(st.st_mode) || remove(previous.c_str()) != 0) {
+    if (stat(previous, &st) == 0) {
+        if (!S_ISREG(st.st_mode) || remove(previous) != 0) {
+            remove(fresh);
             return false;
         }
     } else if (errno != ENOENT) {
+        remove(fresh);
         return false;
     }
-    if (rename(name, previous.c_str()) != 0) {
+    if (rename(name, previous) != 0) {
+        remove(fresh);
         return false;
     }
     if (rename(fresh, name) != 0) {
         /* If this too fails, recover() will try again on the next read. */
-        rename(previous.c_str(), name);
+        rename(previous, name);
+        remove(fresh);
         return false;
     }
-    remove(previous.c_str());
+    remove(previous);
     return true;
 }
 

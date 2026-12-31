@@ -195,10 +195,17 @@ $(3DS_DIR)/obj/gen/%.o: build/gen/%.c $(3DS_TREE)/overlaid.txt $(FLOATS) engine/
 	-Iengine/runtime -Iengine/numeric -Iengine/3ds -Ibuild/gen/src -Ibuild/gen/modules -Ibuild/gen/events \
 	-Ibuild/gen/sdk -Itools/pl_mpeg -I$(CTRULIB)/include
 # the SDK's C library headers come after the target's, which GCC searches last:
-# a host source that includes stdio.h gets newlib's, not Shinobi's
-3DS_ENGINE_CFLAGS := $(3DS_ARCH) -std=gnu17 -O2 -g -fno-strict-aliasing -ffp-contract=off -frounding-math -w \
+# a host source that includes stdio.h gets newlib's, not Shinobi's.
+# Host-side 3DS engine C/C++ does not need SH-4 rounding/no-FMA constraints
+# (only game C and asm.c do), so compile engine files with -O3 while keeping
+# IEEE NaN/Inf checks intact (no -ffast-math / -ffinite-math-only).
+3DS_ENGINE_CFLAGS := $(3DS_ARCH) -std=gnu17 -O3 -g -fno-strict-aliasing -fno-math-errno -fno-trapping-math -w \
 	-DNONMATCHING -D__ptr32= -D__uptr= -DSA_3DS=1 -DSA_3DS_RAM=$(3DS_RAM) \
 	$(if $(SA3DS_HEAPWATCH),-DSA3DS_HEAPWATCH=1) \
+	-include engine/native/prelude.h -include engine/3ds/prelude.h
+3DS_ASM_CFLAGS := $(3DS_ARCH) -std=gnu17 -O2 -g -fno-strict-aliasing -ffp-contract=off -frounding-math -w \
+	-DNONMATCHING -D__ptr32= -D__uptr= -DSA_3DS=1 -DSA_3DS_RAM=$(3DS_RAM) \
+	-DSA_NUMERIC_NATIVE_INLINE \
 	-include engine/native/prelude.h -include engine/3ds/prelude.h
 # the C++ side: the runtime's core, SA1's client, which turns the adapter's
 # records into the engine's calls, the PC's readers of the disc and its PVRs,
@@ -210,7 +217,8 @@ $(3DS_DIR)/obj/gen/%.o: build/gen/%.c $(3DS_TREE)/overlaid.txt $(FLOATS) engine/
 # header of their bytes
 3DS_SHADERS := $(wildcard engine/3ds/*.v.pica)
 3DS_SHADERS_H := $(3DS_SHADERS:engine/3ds/%.v.pica=$(3DS_DIR)/shaders/%.v.shbin.h)
-3DS_CXXFLAGS := $(3DS_ARCH) -std=gnu++17 -fno-exceptions -fno-rtti -O2 -g -DSA_3DS=1 -I$(ENGINE_INCLUDE) \
+3DS_CXXFLAGS := $(3DS_ARCH) -std=gnu++17 -fno-exceptions -fno-rtti -O3 -g -fno-math-errno -fno-trapping-math \
+	-DSA_3DS=1 -I$(ENGINE_INCLUDE) \
 	-Iengine/runtime -Iengine/sa1 -Iengine/pc -Iengine/3ds -I$(CTRULIB)/include -I$(3DS_DIR)/shaders
 3DS_ENGINE_OBJ := $(3DS_ENGINE_C:%.c=$(3DS_DIR)/obj/%.o) $(3DS_ENGINE_CPP:%.cpp=$(3DS_DIR)/obj/%.o)
 
@@ -242,10 +250,9 @@ $(3DS_ASM_C): engine/tools/asm2c.py $(foreach f,$(NATIVE_ASM),$(firstword $(subs
 	$(Q)python3 engine/tools/asm2c.py $@ $(NATIVE_ASM)
 3DS_ASM_OBJ := $(3DS_DIR)/obj/asm.o
 # FIPR and FTRV inline there, as the numeric build's SA_NUMERIC_NATIVE takes them
-$(3DS_ASM_OBJ): private 3DS_ENGINE_CFLAGS += -DSA_NUMERIC_NATIVE_INLINE
 $(3DS_ASM_OBJ): $(3DS_ASM_C) $(3DS_MK) $(3DS_TREE)/overlaid.txt | $(3DS_DIR)
 	@$(call status,3ds,$<)
-	$(Q)$(TARGET_CC) $(3DS_ENGINE_CFLAGS) $(3DS_ENGINE_INC) -c -o $@ $<
+	$(Q)$(TARGET_CC) $(3DS_ASM_CFLAGS) $(3DS_ENGINE_INC) -c -o $@ $<
 
 # play math, the SH-4's float operations as the target computes them. the
 # console build takes SA_NUMERIC_CONSOLE, so the bits are the console's, but

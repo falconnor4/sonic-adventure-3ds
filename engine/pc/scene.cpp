@@ -1043,6 +1043,7 @@ bool Scene::cache_acquire(CacheItem &item, uint32_t count)
         }
         cache_next_ = at + pages;
         item.page = static_cast<uint16_t>(at);
+        item.count = static_cast<uint16_t>(count);
         return true;
     }
     return false;
@@ -1052,22 +1053,36 @@ bool Scene::cache_acquire(CacheItem &item, uint32_t count)
  * On hit (matching mesh.serial + immutable materials pointer), emits pre-merged
  * material-sorted batches directly without scanning meshsets or touching vertex
  * arrays. */
-uint16_t Scene::add_resident_world(const float m[12], const float light[3], uint8_t palette)
+uint16_t Scene::add_resident_world(const float m[12], const float light[3], uint8_t palette,
+                                   const float matclr[4], const float ramp[4])
 {
     ResidentWorld w;
 
     memcpy(w.m, m, sizeof w.m);
     memcpy(w.light, light, 3 * sizeof(float));
     w.light[3] = static_cast<float>(palette & 7);
+    if (matclr != nullptr) {
+        memcpy(w.matclr, matclr, sizeof w.matclr);
+    } else {
+        w.matclr[0] = w.matclr[1] = w.matclr[2] = w.matclr[3] = 1.0F;
+    }
+    if (ramp != nullptr) {
+        memcpy(w.ramp, ramp, sizeof w.ramp);
+    } else {
+        w.ramp[0] = 0.0F;
+        w.ramp[1] = 1.0F;
+        w.ramp[2] = 0.0F;
+        w.ramp[3] = 0.0F;
+    }
     if (!resident_worlds_.empty() && memcmp(&resident_worlds_.back(), &w, sizeof w) == 0) {
         return static_cast<uint16_t>(resident_worlds_.size() - 1);
     }
-    uint32_t words[16];
+    uint32_t words[24];
 
     memcpy(words, &w, sizeof words);
     uint32_t h = 2166136261U;
 
-    for (uint32_t i = 0; i < 16; i++) {
+    for (uint32_t i = 0; i < 24; i++) {
         h = (h ^ words[i]) * 16777619U;
     }
     uint32_t slot = (h ^ (h >> 16)) & (RESIDENT_WORLD_HASH_SIZE - 1);
@@ -1101,22 +1116,18 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
                             bool &skip_ring)
 {
     skip_ring = false;
+    const bool is_palette = shade.mode == SA_SHADE_PALETTE;
+    const bool is_ramp_lin = shade.mode == SA_SHADE_RAMP || shade.mode == SA_SHADE_LINEAR;
+
     if (resident_ring_size_ == resident_host_->size || mesh.serial == 0 ||
         mesh.meshsets == 0 || mesh.meshsets > 128 ||
-        shade.mode != SA_SHADE_PALETTE ||
+        (!is_palette && !is_ramp_lin) ||
         resident_worlds_.size() >= UINT16_MAX) {
         return false;
     }
-    bool nearest = false;
-#ifdef __arm__
-    uint32_t control;
-
-    __asm__ volatile("vmrs %0, fpscr" : "=r"(control));
-    if ((control & (3U << 22)) != 0) {
-        return false;
+    if (!is_palette) {
+        skip_ring = true;
     }
-    nearest = true;
-#endif
     /* 2-way set-associative lookup keyed by (mesh.serial, layout-relevant
      * material flags hash) so animated materials whose pointer changes each
      * frame still hit without re-uploading or falling back to CPU. */
@@ -1163,11 +1174,22 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
     CacheItem &item = *slot_ptr;
 
     if (!hit) {
+        bool nearest = false;
+#ifdef __arm__
+        uint32_t control;
+
+        __asm__ volatile("vmrs %0, fpscr" : "=r"(control));
+        if ((control & (3U << 22)) != 0) {
+            return false;
+        }
+        nearest = true;
+#endif
         const uint8_t *scan = mesh.sets;
         uint32_t opaque_corners = 0;
         uint32_t blend_sets = 0;
         bool can_sort = (shade.flags & SA_SHADE_NO_DEPTH_WRITE) == 0;
         bool white_seen = false;
+        bool const_seen = false;
         struct SetInfo {
             const uint8_t *ptr;
             uint16_t material;
@@ -1189,8 +1211,7 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
             uint32_t flags = materials[head.material].flags;
 
             if (flags & SA_MAT_CONSTANT) {
-                skip_ring = true;
-                return false;
+                const_seen = true;
             }
             if (mesh.normals == nullptr && (flags & SA_MAT_ENV) != 0) {
                 skip_ring = true;
@@ -1207,7 +1228,7 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
                     can_sort = false;
                 }
                 uint8_t sflags = ((flags & SA_MAT_ENV) ? 1U : 0U) |
-                                 ((white_seen || mesh.normals == nullptr) ? 2U : 0U);
+                                 (((flags & SA_MAT_WHITE) != 0 || mesh.normals == nullptr) ? 2U : 0U);
 
                 opq[opq_n++] = SetInfo{scan, static_cast<uint16_t>(head.material),
                                        static_cast<uint16_t>(head.corners), sflags,
@@ -1216,7 +1237,7 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
             }
             scan += meshset_bytes(head);
         }
-        if (blend_sets != 0 || white_seen || opaque_corners == 0) {
+        if (blend_sets != 0 || white_seen || const_seen || opaque_corners == 0) {
             skip_ring = true;
         }
         if (opaque_corners == 0) {
@@ -1228,10 +1249,14 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
             }
             cache_release(item);
         }
-        /* Require repeat use before caching non-scene actors that may deform. */
+        /* Require repeat use before caching non-scene actors that may deform.
+         * Also skip the resident ring on first sight so 1-frame deforming
+         * meshes (animations, Character Select, events) do not thrash the
+         * ring buffer and residents_ hash map with throwaway uploads. */
         if (item.serial != mesh.serial) {
             item.serial = mesh.serial;
             if ((d.instance & SA_INSTANCE_SCENE) == 0) {
+                skip_ring = true;
                 return false;
             }
         }
@@ -1323,11 +1348,12 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
         resident_uploaded_ += opaque_corners;
     }
     item.seen = cache_clock_;
-    uint16_t world_index = add_resident_world(d.object_to_world, light, shade.palette);
+    uint16_t base_world_index = UINT16_MAX;
     uint32_t base_slot = resident_ring_size_ + item.page * RESIDENT_CACHE_PAGE;
     uint32_t fog_bits = static_cast<uint32_t>(shade.fog & 3) << BATCH_FOG_SHIFT;
     uint8_t depth_write = shade.flags & SA_SHADE_NO_DEPTH_WRITE ? 0 : 1;
     bool bounded_world = mesh.bounded_points;
+    constexpr float INV_255 = 1.0F / 255.0F;
 
     for (int i = 0; i < 12 && bounded_world; i++) {
         bounded_world = fabsf(d.object_to_world[i]) <= (i % 4 == 3 ? 0x1p22F : 0x1p4F);
@@ -1335,7 +1361,46 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
     for (const CacheSpan &sp : item.spans) {
         const sa_material &mat = materials[sp.material];
         bool env = (sp.flags & 1U) != 0;
-        bool white = (sp.flags & 2U) != 0;
+        bool use_primary = false;
+        uint16_t world_index = 0;
+
+        if (is_palette) {
+            if (mat.flags & SA_MAT_CONSTANT) {
+                float mc[4] = {
+                    static_cast<float>((d.tint >> 16) & 0xffU) * INV_255,
+                    static_cast<float>((d.tint >> 8) & 0xffU) * INV_255,
+                    static_cast<float>(d.tint & 0xffU) * INV_255,
+                    static_cast<float>(mat.alpha) * INV_255};
+                float rm[4] = {0.0F, 1.0F, 0.0F, 0.0F};
+
+                world_index = add_resident_world(d.object_to_world, light, shade.palette, mc, rm);
+                use_primary = true;
+            } else {
+                if (base_world_index == UINT16_MAX) {
+                    base_world_index = add_resident_world(d.object_to_world, light, shade.palette);
+                }
+                world_index = base_world_index;
+                use_primary = (sp.flags & 2U) != 0;
+            }
+        } else {
+            /* SA_SHADE_RAMP / SA_SHADE_LINEAR: hardware vertex lighting via lit.v.pica */
+            const bool unlit = (mat.flags & SA_MAT_UNLIT) != 0;
+            const bool is_diffuse_only =
+                (shade.mode == SA_SHADE_LINEAR && unlit) || mesh.normals == nullptr;
+            float mc[4] = {
+                static_cast<float>((mat.diffuse >> 16) & 0xffU) * INV_255,
+                static_cast<float>((mat.diffuse >> 8) & 0xffU) * INV_255,
+                static_cast<float>(mat.diffuse & 0xffU) * INV_255,
+                static_cast<float>((mat.diffuse >> 24) & 0xffU) * INV_255};
+            float rm[4] = {
+                is_diffuse_only ? 0.0F : -shade.diffuse,
+                is_diffuse_only ? 1.0F : shade.ambient,
+                is_diffuse_only ? 0.0F : (shade.mode == SA_SHADE_RAMP ? 1.0F : 0.0F),
+                0.0F};
+
+            world_index = add_resident_world(d.object_to_world, light, shade.palette, mc, rm);
+            use_primary = true;
+        }
         uint32_t tex = (mat.flags & SA_MAT_TEXTURE) != 0 ? textures[sp.material] : 0;
         Batch out;
 
@@ -1346,7 +1411,7 @@ bool Scene::resident_cached(const sa_draw &d, const MeshView &mesh,
                           (mat.flags & SA_MAT_OFFSET ? BATCH_OFFSET : 0) |
                           (mesh.bounded_uv && !env ? BATCH_BOUNDED_UV : 0) |
                           (env ? BATCH_ENV : 0) |
-                          (white ? BATCH_WHITE : 0) | fog_bits;
+                          (use_primary ? BATCH_WHITE : 0) | fog_bits;
         out.state.texture = tex;
         out.state.sample = sample_of(mat.filter, mat.mip_bias) |
                            (mat.flags & SA_MAT_CLAMP_U ? SAMPLE_CLAMP_U : 0) |
@@ -1641,7 +1706,9 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
     /* Dispatch resident draws BEFORE scanning meshsets or computing
      * placed()-only state (bounded_world, draw_z, want_env, offsets). */
     if (resident_host_ != nullptr && !baking_ && !skip_opaque_ &&
-        shade.mode == SA_SHADE_PALETTE && mesh.serial != 0 &&
+        (shade.mode == SA_SHADE_PALETTE || shade.mode == SA_SHADE_RAMP ||
+         shade.mode == SA_SHADE_LINEAR) &&
+        mesh.serial != 0 &&
         resident_draw(d, mesh, materials, textures, shade, light)) {
         return;
     }
@@ -1659,6 +1726,9 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
     bool baking = false;
 #endif
     uint32_t points = mesh.count;
+    if (mesh.meshsets == 0 || mesh.materials == 0 || materials == nullptr) {
+        return;
+    }
     bool specular = (materials[0].flags & SA_MAT_SPECULAR) != 0;
     uint32_t pal = shade.palette & 7;
     float origin[3] = {w[3], w[7], w[11]};
@@ -1795,6 +1865,43 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                                 ? (scaled < 255.0F ? static_cast<int>(scaled) : 255)
                                 : 0;
                 bout[i] = pal_base[entry];
+            }
+        }
+    } else if (want_intensity && !want_normal && !want_env && mnrm != nullptr) {
+        /* Fast VFP-register path for SA_SHADE_RAMP / SA_SHADE_LINEAR (Sonic,
+         * Tails, NPCs, enemies, items): eliminates per-vertex mode branches
+         * and cross-TU ninja_intensity() calls. */
+        const float dlx = -shade.diffuse * lx;
+        const float dly = -shade.diffuse * ly;
+        const float dlz = -shade.diffuse * lz;
+        const float amb = shade.ambient;
+        float *__restrict iout = intensity_.data();
+
+        if (shade.mode == SA_SHADE_RAMP) {
+            for (uint32_t i = 0; i < points; i++) {
+                const float px = mpts[i * 3 + 0];
+                const float py = mpts[i * 3 + 1];
+                const float pz = mpts[i * 3 + 2];
+
+                wout[i * 3 + 0] = w00 * px + w01 * py + w02 * pz + w03;
+                wout[i * 3 + 1] = w10 * px + w11 * py + w12 * pz + w13;
+                wout[i * 3 + 2] = w20 * px + w21 * py + w22 * pz + w23;
+                float prod = mnrm[i * 3 + 0] * dlx + mnrm[i * 3 + 1] * dly +
+                             mnrm[i * 3 + 2] * dlz;
+
+                iout[i] = amb + (prod > 0.0F ? prod : 0.0F);
+            }
+        } else {
+            for (uint32_t i = 0; i < points; i++) {
+                const float px = mpts[i * 3 + 0];
+                const float py = mpts[i * 3 + 1];
+                const float pz = mpts[i * 3 + 2];
+
+                wout[i * 3 + 0] = w00 * px + w01 * py + w02 * pz + w03;
+                wout[i * 3 + 1] = w10 * px + w11 * py + w12 * pz + w13;
+                wout[i * 3 + 2] = w20 * px + w21 * py + w22 * pz + w23;
+                iout[i] = amb + (mnrm[i * 3 + 0] * dlx + mnrm[i * 3 + 1] * dly +
+                                 mnrm[i * 3 + 2] * dlz);
             }
         }
     } else
@@ -2080,6 +2187,45 @@ void Scene::placed(const sa_draw &d, const MeshView &mesh,
                     palette_triangle<false>(tri, corners + c,
                                             uv != nullptr ? uv + c * 2 : nullptr,
                                             world_.data(), base_.data(), offset_.data());
+                }
+            } else if (color == CORNER_SCALED && !env && !want_palette) {
+                /* Hoisted inline fast path for SA_SHADE_RAMP / SA_SHADE_LINEAR
+                 * triangles: avoids per-corner switch, cross-TU ninja_scaled()
+                 * call, and unused base_/offset_ reads. */
+                const float *__restrict wp = world_.data();
+                const float *__restrict ip = intensity_.data();
+                const uint32_t d_a = diffuse & 0xff000000U;
+                const uint32_t d_r = (diffuse >> 16) & 0xffU;
+                const uint32_t d_g = (diffuse >> 8) & 0xffU;
+                const uint32_t d_b = diffuse & 0xffU;
+
+                for (int k = 0; k < 3; k++) {
+                    uint32_t i = corners[c + k];
+                    Vertex &out = tri[k];
+                    float inten = ip[i];
+                    float held = inten > 0.0F ? (inten < 1.0F ? inten : 1.0F) : 0.0F;
+                    uint32_t sc = static_cast<uint32_t>(held * 255.0F);
+                    uint32_t vr = d_r * sc;
+                    uint32_t vg = d_g * sc;
+                    uint32_t vb = d_b * sc;
+                    uint32_t sr = (vr + 1U + (vr >> 8)) >> 8;
+                    uint32_t sg = (vg + 1U + (vg >> 8)) >> 8;
+                    uint32_t sb = (vb + 1U + (vb >> 8)) >> 8;
+
+                    out.at[0] = wp[i * 3 + 0];
+                    out.at[1] = wp[i * 3 + 1];
+                    out.at[2] = wp[i * 3 + 2];
+                    out.base = d_a | (sb << 16) | (sg << 8) | sr;
+#ifndef SA_3DS
+                    out.offset = 0;
+#endif
+                    if (uv != nullptr) {
+                        out.uv[0] = uv[(c + k) * 2];
+                        out.uv[1] = uv[(c + k) * 2 + 1];
+                    } else {
+                        out.uv[0] = 0.0F;
+                        out.uv[1] = 0.0F;
+                    }
                 }
             } else {
                 for (int k = 0; k < 3; k++) {

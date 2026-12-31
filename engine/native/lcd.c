@@ -30,7 +30,7 @@ int32_t pdLcdGetDirection(uint32_t port)
 
 int32_t pdVmsLcdWrite1(uint32_t port, void *data)
 {
-    if (!pdVmsLcdIsReady(port)) {
+    if (!pdVmsLcdIsReady(port) || data == NULL) {
         return PDD_LCDERR_NO_LCD;
     }
     native_vmu_show((const uint8_t *)data);

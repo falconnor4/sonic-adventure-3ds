@@ -29,7 +29,8 @@ uint64_t sa3ds_ticks_capture[4];
 /* within the models': the state and the matrix, the part, the model's draw,
  * and shape_of */
 uint64_t sa3ds_ticks_model_parts[12];
-#define CAPTURE_TICK() sa3ds_profile_tick()
+extern int sa3ds_profile;
+#define CAPTURE_TICK() (sa3ds_profile ? sa3ds_profile_tick() : 0ULL)
 #endif
 
 /* what the records read of the game's task, in the host's layout */
@@ -104,6 +105,7 @@ static uint32_t
 
 static struct task *sa1_step_task;
 void (*native_picture_sink)(const uint8_t *records, size_t bytes);
+void (*native_picture_swap)(uint8_t **records, size_t *room, size_t bytes);
 
 /* the game's statics the adapter reads, by the names the program keeps for
  * them (native.h). sa1_statics_find sets every one or none, so a static found
@@ -161,8 +163,23 @@ static void emit(uint16_t kind, void *record, uint32_t bytes, const void *tail,
         return;
     }
     if (need > records_room) {
-        records_room = need * 2;
-        records = realloc(records, records_room);
+        size_t next = need > records_room * 2 ? need + (64U << 10) : records_room * 2;
+        uint8_t *more;
+
+        if (next < need) {
+            next = need;
+        }
+        more = realloc(records, next);
+        if (more == NULL && next > need) {
+            next = need;
+            more = realloc(records, next);
+        }
+        if (more == NULL) {
+            records_refused++;
+            return;
+        }
+        records = more;
+        records_room = next;
     }
     records_most = need > records_most ? need : records_most;
     memcpy(record, &head, sizeof head);
@@ -689,10 +706,26 @@ void native_capture_mesh_snapshots(native_mesh_snapshot take)
  * keeps the bytes of the mesh its hash names, all of them within
  * OWN_SNAPSHOT_ROOM bytes. a memo the room can't take goes without one,
  * and hashes its model each draw */
+#ifdef SA_3DS
+#define OWN_SNAPSHOT_ROOM (768U * 1024U)
+#else
 #define OWN_SNAPSHOT_ROOM (1536U * 1024U)
+#endif
 static int own_snapshots;
 static uint8_t *own_bytes[MESH_MEMOS];
 static uint32_t own_size[MESH_MEMOS], own_room[MESH_MEMOS], own_total;
+
+static void own_snapshots_clear(void)
+{
+    for (uint32_t i = 0; i < MESH_MEMOS; i++) {
+        free(own_bytes[i]);
+        own_bytes[i] = NULL;
+        own_size[i] = 0;
+        own_room[i] = 0;
+    }
+    own_total = 0;
+    memset(mesh_memos, 0, sizeof mesh_memos);
+}
 
 static const uint8_t *own_snapshot_unused(uint32_t mesh, uint32_t *bytes)
 {
@@ -863,11 +896,23 @@ static uint32_t mesh_of(const NJS_MODEL *model)
             }
             /* a name the run lost goes as any new one does */
             (void)model_hash(model, sizes);
+            uint64_t out_bytes = model_bytes(model, sizes, NULL);
+
+            if (out_bytes > MESH_ROOM) {
+                uint32_t lost_slot = table_find(&meshes, meshes.named);
+
+                if (lost_slot < TABLE_SLOTS) {
+                    table_forget(&meshes, lost_slot);
+                }
+                records_refused++;
+                return SA_CAP_NONE;
+            }
             sa_cap_mesh again = {.mesh = id, .format = SA_MESH_NINJA_INLINE};
 
             emit(SA_CAP_MESH, &again, sizeof again, mesh_bytes,
                  (uint32_t)model_bytes(model, sizes, mesh_bytes));
             mesh_memos[memo].id = id;
+            mesh_memos[memo].slot = table_find(&meshes, meshes.named);
             return id;
         }
     }
@@ -900,23 +945,22 @@ static uint32_t mesh_of(const NJS_MODEL *model)
     uint64_t nbytes = 0;
 
 #ifdef SA_3DS
-    /* Fast trusted path (31 of 32 pictures for proven immutable models): verify
-     * header/counts/center from compact mesh_memos without cache-missing into
-     * the 1.5 MB own_bytes snapshot buffer or scanning meshsets. */
+    /* Fast trusted path (63 of 64 pictures for proven immutable models): ONLY
+     * take this when the mesh is still live at its cached slot in meshes. If
+     * it aged out (MESH_KEEP) or moved in table_tidy, fall through to full
+     * spans=1 verification so sizes[] is always computed before model_bytes. */
     if (!spans && snapshot &&
         (uint32_t)model->nbPoint == mesh_memos[memo].nb_point &&
         model->nbMeshset == mesh_memos[memo].nb_meshset &&
         model->nbMat == mesh_memos[memo].nb_mat &&
         (model->normals != NULL) == (mesh_memos[memo].has_normals != 0) &&
         memcmp(&model->center, mesh_memos[memo].center, 16) == 0) {
-        hash = mesh_memos[memo].hash;
-        snapshot_matches++;
-        snap_hit = 1;
-        nbytes = snapshot_bytes;
+        uint64_t cached_hash = mesh_memos[memo].hash;
         uint32_t s = mesh_memos[memo].slot;
 
-        if (s < TABLE_SLOTS && meshes.keys[s] == hash) {
-            meshes.named = hash;
+        if (s < TABLE_SLOTS && meshes.keys[s] == cached_hash) {
+            snapshot_matches++;
+            meshes.named = cached_hash;
             id = meshes.ids[s];
             if (meshes.used[s] != picture_number) {
                 meshes.used[s] = picture_number;
@@ -927,7 +971,8 @@ static uint32_t mesh_of(const NJS_MODEL *model)
             sa3ds_ticks_capture[1] += CAPTURE_TICK() - hashing;
             return id;
         }
-    } else
+        spans = 1;
+    }
 #endif
     if (snapshot && model_snapshot_same(model, sizes, snapshot, snapshot_bytes, spans)) {
         hash = mesh_memos[memo].hash;
@@ -984,6 +1029,22 @@ static uint32_t mesh_of(const NJS_MODEL *model)
         if (own_snapshots && !snap_hit && own_size[memo] == nbytes && nbytes != 0) {
             emit(SA_CAP_MESH, &mesh, sizeof mesh, own_bytes[memo], (uint32_t)nbytes);
         } else {
+            if (snap_hit && !spans) {
+                for (uint32_t i = 0; i < model->nbMeshset; i++) {
+                    set_size(&model->meshsets[i], &sizes[i]);
+                }
+            }
+            uint64_t out_bytes = model_bytes(model, sizes, NULL);
+
+            if (out_bytes > MESH_ROOM) {
+                uint32_t lost_slot = table_find(&meshes, meshes.named);
+
+                if (lost_slot < TABLE_SLOTS) {
+                    table_forget(&meshes, lost_slot);
+                }
+                records_refused++;
+                return SA_CAP_NONE;
+            }
             emit(SA_CAP_MESH, &mesh, sizeof mesh, mesh_bytes,
                  (uint32_t)model_bytes(model, sizes, mesh_bytes));
         }
@@ -1602,6 +1663,10 @@ static uint32_t palettes_blocks;
 static size_t palettes_offsets;
 static uint32_t pal_step_seen = UINT32_MAX;
 static uint32_t pal_step_blocks;
+#ifdef SA_3DS
+static uint32_t pal_pic_seen = UINT32_MAX;
+static uint32_t pal_pic_blocks;
+#endif
 
 /* words_same of every other word, from a and b on: count words compared */
 static int halves_same(const uint32_t *a, const uint32_t *b, size_t count)
@@ -1661,12 +1726,14 @@ static void palettes_drawn(uint32_t palette, int32_t points, int specular)
 #ifdef SA_3DS
     /* On 3DS only the 8 palettes' base colors (even words) are used; specular
      * offset words and SA_CAP_UNLIT_OFFSETS are never read by the 3DS backend
-     * or Scene. Palettes only change during task step(), never inside draw(). */
+     * or Scene. SA1 never mutates the same palette slot twice within one
+     * picture, so checking each slot once per picture avoids ~130 redundant
+     * 2 KB palette scans per frame when tasks draw inside step(). */
     (void)points;
     (void)specular;
     uint32_t halves = 1U << (2 * palette);
 
-    if (pal_step_seen == step_gen && (pal_step_blocks & halves) != 0) {
+    if (pal_pic_seen == picture_number && (pal_pic_blocks & halves) != 0) {
         return;
     }
     if (!halves_same((const uint32_t *)&palettes_words[from],
@@ -1675,11 +1742,11 @@ static void palettes_drawn(uint32_t palette, int32_t points, int specular)
         snap_palettes();
         halves = 0x3ffffU;
     }
-    if (pal_step_seen != step_gen) {
-        pal_step_seen = step_gen;
-        pal_step_blocks = 0;
+    if (pal_pic_seen != picture_number) {
+        pal_pic_seen = picture_number;
+        pal_pic_blocks = 0;
     }
-    pal_step_blocks |= halves;
+    pal_pic_blocks |= halves;
     return;
 #else
     const size_t unlit = SA_CAP_PALETTES_COUNT * PALETTE_WORDS;
@@ -2138,9 +2205,10 @@ static uint32_t shape_of(const NJS_MODEL *model)
  * picture_names. begin_picture steps picture_names, so no slot is cleared.
  * every draw no task owns counts as one drawer's */
 #ifdef SA_3DS
-/* the 3DS's: the stages' busiest picture named 307 (Sky Deck, Azahar) of the
- * 4096 these hold, where 1 << 17 took 2 MB of an Old 3DS's 64 */
-#define NAME_SLOTS (1U << 13)
+/* On 3DS without desktop capture, nth_of() is bypassed (draw.thing/nth are
+ * unused by the 3DS backend); keep only 512 slots (8 KB vs 128 KB) in .bss
+ * to give Old 3DS +120 KB of permanent heap headroom. */
+#define NAME_SLOTS (1U << 9)
 #else
 #define NAME_SLOTS (1U << 17)
 #endif
@@ -2480,11 +2548,17 @@ static int model_draw(const NJS_MODEL *model, uint8_t mode,
         return 0;
     }
     reads->mesh = meshes.named;
-    const NJS_MATERIAL *first =
-        &model->mats[model->meshsets->type_matId & MATERIAL_ID];
-    uint32_t first_flags = flags_as_drawn(state->attrs, first->attrflags);
-    uint32_t specular =
-        !(first_flags & NJD_FLAG_IGNORE_SPECULAR) && first->specular.color != 0;
+    uint32_t specular = 0;
+
+    if (model->nbMeshset != 0 && model->meshsets != NULL && model->mats != NULL &&
+        count > 0) {
+        const NJS_MATERIAL *first =
+            &model->mats[model->meshsets->type_matId & MATERIAL_ID];
+        uint32_t first_flags = flags_as_drawn(state->attrs, first->attrflags);
+
+        specular =
+            !(first_flags & NJD_FLAG_IGNORE_SPECULAR) && first->specular.color != 0;
+    }
     uint32_t list_id = 0;
     int list_cached = 0;
     uint32_t ml_slot = 0;
@@ -2902,7 +2976,6 @@ static struct part *part_drawn(const NJS_MODEL *model, const float world[12])
         uint32_t seed_id = (uint32_t)(seed - parts) + 1;
 
         if (seed->unique_model || part_heads[part_home(model)] == seed_id) {
-            memcpy(seed->world, world, 12 * sizeof world[0]);
             part_seen(seed_id - 1);
             return seed;
         }
@@ -3069,6 +3142,14 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
         begin_picture();
     }
     if (visible_only && (flags & SA_DRAW_OUT)) {
+#ifdef SA_3DS
+        /* The 3DS backend does not use desktop world.cpp interpolation
+         * (draw.thing / draw.nth): skip to_world(), part_drawn(), shape_of(),
+         * and nth_of() completely for offscreen culled models on Core 0. */
+        if (!capture) {
+            return;
+        }
+#endif
         /* Keep the picture even when every model is out. Keep the hidden
          * call's part matching and naming too, so later visible draws have
          * the same instance/thing/nth. No consumer of this mode needs the
@@ -3282,16 +3363,29 @@ static void record_model(const NJS_MODEL *model, uint8_t mode,
         draw.instance = part->instance;
     } else {
 #ifdef SA_3DS
-        uint64_t shaping = CAPTURE_TICK();
-#endif
+        /* The 3DS backend never reads draw.thing or draw.nth (only desktop
+         * world.cpp interpolation does); skip shape_of() hashing and nth_of()
+         * probing on every non-part draw on Core 0 unless writing a capture. */
+        if (!capture) {
+            draw.thing = 0;
+            draw.nth = 0;
+        } else {
+            uint64_t shaping = CAPTURE_TICK();
+
+            draw.thing = shape_of(model);
+            sa3ds_ticks_model_parts[3] += CAPTURE_TICK() - shaping;
+            if (!nth_of(draw.instance, draw.thing, &draw.nth)) {
+                picture_lost++;
+                return;
+            }
+        }
+#else
         draw.thing = shape_of(model);
-#ifdef SA_3DS
-        sa3ds_ticks_model_parts[3] += CAPTURE_TICK() - shaping;
-#endif
         if (!nth_of(draw.instance, draw.thing, &draw.nth)) {
             picture_lost++;
             return;
         }
+#endif
     }
     draw.view = view_id(1);
     if (draw.view == 0) {
@@ -3678,6 +3772,9 @@ void native_land_released(void)
     memset(exact_heads, 0, sizeof exact_heads);
     memset(meshes.holds, 0, sizeof meshes.holds);
     memset(lists.holds, 0, sizeof lists.holds);
+    if (own_snapshots) {
+        own_snapshots_clear();
+    }
 }
 
 /* Ninja's attributes of a sprite, NJD_SPRITE_ANGLE to NJD_SPRITE_ALPHA, each
@@ -4329,10 +4426,22 @@ void sa1_picture_end(void)
         fwrite(records, 1, records_used, capture);
         fflush(capture);
     }
-    if (native_picture_sink && records_used) {
+    if (native_picture_swap && records_used) {
+        native_picture_swap(&records, &records_room, records_used);
+    } else if (native_picture_sink && records_used) {
         native_picture_sink(records, records_used);
     }
     records_used = 0;
+#ifdef SA_3DS
+    if (records_room > (512U << 10)) {
+        uint8_t *tight = realloc(records, 256U << 10);
+
+        if (tight != NULL) {
+            records = tight;
+            records_room = 256U << 10;
+        }
+    }
+#endif
     recording = recorded();
 }
 

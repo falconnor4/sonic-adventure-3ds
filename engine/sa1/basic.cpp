@@ -308,6 +308,10 @@ bool ninja_to_mesh_bytes(const std::vector<uint8_t> &file, uint32_t base,
                  (has_uv && out_corners != 0 ? static_cast<size_t>(out_corners) * 8 : 0);
     }
 
+    if (total > (2U << 20)) {
+        why = "a model whose expanded mesh exceeds 2 MB";
+        return false;
+    }
     out.resize(total);
     uint8_t *dst = out.data();
     sa_mesh head{};

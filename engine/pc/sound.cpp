@@ -379,7 +379,22 @@ bool Sound::create()
 void Sound::destroy()
 {
 #ifdef SA_3DS
-    pcm_cache_clear();
+    pcm_cache_clear(false);
+    drain_deferred_pcm_frees();
+    if (queue_ != nullptr) {
+        uint32_t head = head_.load(std::memory_order_relaxed);
+        uint32_t tail = tail_.load(std::memory_order_relaxed);
+
+        while (head != tail) {
+            Entry &e = queue_[head % QUEUE];
+
+            if (e.what == ENTRY_STREAM && e.file != nullptr) {
+                fclose(static_cast<FILE *>(e.file));
+                e.file = nullptr;
+            }
+            head++;
+        }
+    }
 #endif
     free(memory_);
     free(bytes_);
@@ -409,20 +424,45 @@ void Sound::stream_close(Stream &s)
 
 const uint8_t *Sound::stream_at(Stream &s, uint32_t at, uint32_t n)
 {
-    if (at + n > s.bytes) {
+    if (n > s.bytes || at > s.bytes - n) {
         return nullptr;
     }
 #ifdef SA_3DS
     if (s.file != nullptr &&
-        (at < s.window_at || at + n > s.window_at + s.window_bytes)) {
+        (at < s.window_at || n > s.window_bytes || at - s.window_at > s.window_bytes - n)) {
         FILE *file = static_cast<FILE *>(s.file);
+        const uint32_t cur_end = s.window_at + s.window_bytes;
 
-        s.window_at = at;
-        s.window_bytes = 0;
-        if (fseek(file, static_cast<long>(s.base + at), SEEK_SET) == 0) {
-            s.window_bytes = static_cast<uint32_t>(fread(s.data, 1, STREAM_WINDOW, file));
+        /* Sequential boundary straddle: preserve the <= (n-1) tail bytes and
+         * keep reading forward from cur_end with zero backward fseek. */
+        if (s.window_bytes > 0 && at >= s.window_at && at < cur_end &&
+            cur_end - at < n && n <= STREAM_WINDOW) {
+            const uint32_t keep = cur_end - at;
+            const uint32_t want = STREAM_WINDOW - keep;
+
+            memmove(s.data, s.data + (at - s.window_at), keep);
+            uint32_t got = static_cast<uint32_t>(fread(s.data + keep, 1, want, file));
+
+            s.window_at = at;
+            s.window_bytes = keep + got;
+        } else {
+            uint32_t aligned = at & ~4095U;
+
+            if (n > STREAM_WINDOW || at - aligned > STREAM_WINDOW - n) {
+                aligned = at;
+            }
+            const bool contiguous = s.window_bytes > 0 && aligned == cur_end;
+
+            s.window_at = aligned;
+            s.window_bytes = 0;
+            if (contiguous) {
+                s.window_bytes = static_cast<uint32_t>(fread(s.data, 1, STREAM_WINDOW, file));
+            } else if (fseek(file, static_cast<long>(s.base + aligned), SEEK_SET) == 0) {
+                s.window_bytes = static_cast<uint32_t>(fread(s.data, 1, STREAM_WINDOW, file));
+            }
         }
-        if (n > s.window_bytes) {
+        if (at < s.window_at || n > s.window_bytes ||
+            at - s.window_at > s.window_bytes - n) {
             return nullptr;
         }
     }
@@ -456,7 +496,7 @@ bool Sound::push(const Entry &entry, const void *data, uint32_t bytes)
     const sa_audio_bank *bank =
         entry.what == ENTRY_BANK ? &entry.bank : nullptr;
 
-    if (lost_.load(std::memory_order_relaxed) != 0 || queued >= QUEUE ||
+    if (lost_.load(std::memory_order_acquire) != 0 || queued >= QUEUE ||
         bytes > SOUND_BYTES) {
         lose(bank, 1);
         return false;
@@ -494,7 +534,7 @@ sa_result Sound::submit(const sa_audio_command *commands, uint32_t count)
     uint32_t queued = tail - head_.load(std::memory_order_acquire);
 
     if (count > QUEUE - queued ||
-        (count != 0 && lost_.load(std::memory_order_relaxed) != 0)) {
+        (count != 0 && lost_.load(std::memory_order_acquire) != 0)) {
         lose(nullptr, count);
         return SA_ERR_FULL;
     }
@@ -535,7 +575,7 @@ sa_result Sound::stream(uint32_t index, const void *data, uint32_t bytes)
 {
     Entry entry{};
 
-    if (index >= STREAMS || bytes > STREAM_BYTES || data == nullptr) {
+    if (index >= STREAMS || bytes > STREAM_BYTES || bytes > SOUND_BYTES || data == nullptr) {
         return SA_ERR_INVALID;
     }
     entry.what = ENTRY_STREAM;
@@ -555,6 +595,7 @@ sa_result Sound::stream_file(uint32_t index, void *file, uint32_t base,
         }
         return SA_ERR_INVALID;
     }
+    setvbuf(static_cast<FILE *>(file), nullptr, _IONBF, 0);
     entry.what = ENTRY_STREAM;
     entry.stream = index;
     entry.file = file;
@@ -672,6 +713,8 @@ void Sound::drain()
             case SA_AUDIO_STREAM_STOP:
                 if (id < STREAMS) {
                     streams_[id].playing = false;
+                    streams_[id].ending = false;
+                    stream_close(streams_[id]);
                 }
                 break;
             case SA_AUDIO_STREAM_VOLUME:
@@ -721,7 +764,7 @@ void Sound::drain()
      * drain then silences again */
     if (lost != 0) {
         silence();
-        lost_.compare_exchange_strong(lost, 0, std::memory_order_relaxed);
+        lost_.compare_exchange_strong(lost, 0, std::memory_order_acq_rel);
     }
 }
 
@@ -736,10 +779,15 @@ void Sound::silence()
     }
     for (Voice &v : voices_) {
         v.on = false;
+#ifdef SA_3DS
+        hw_release_voice(v);
+#endif
     }
     active_voice_count_ = 0;
     for (uint32_t i = 0; i < STREAMS; i++) {
         streams_[i].playing = false;
+        streams_[i].ending = false;
+        stream_close(streams_[i]);
         wait_[i] = 0;
     }
     for (uint32_t word = 0; word < BANKS / 64; word++) {
@@ -973,6 +1021,9 @@ void Sound::note_on(uint32_t port, uint32_t channel, uint32_t key,
                 continue;
             }
             Voice &v = *take_voice();
+#ifdef SA_3DS
+            hw_release_voice(v);
+#endif
             /* the registers are 16-bit words, rNN at split + NN / 2 */
             uint32_t r00 = read16(split), r04 = read16(split + 2);
             uint32_t r10 = read16(split + 8), r14 = read16(split + 10);
@@ -1239,7 +1290,8 @@ inline bool nonzero(double d)
     return (bits << 1) != 0;
 }
 
-void Sound::voice_frame(Voice &v, float &left, float &right)
+void Sound::voice_frame(Voice &v, float &left, float &right,
+                        const int16_t *cached_pcm)
 {
     /* the position past the loop's end, by its whole part: the end is a
      * whole sample, so the two tests agree */
@@ -1269,7 +1321,10 @@ void Sound::voice_frame(Voice &v, float &left, float &right)
     double frac = v.position - at;
     int32_t a, b;
 
-    if (at + 1 < v.loop_end && v.format == FORMAT_ADPCM && v.decoded > at + 1) {
+    if (cached_pcm != nullptr && at < v.loop_end) {
+        a = cached_pcm[at];
+        b = cached_pcm[at + 1];
+    } else if (at + 1 < v.loop_end && v.format == FORMAT_ADPCM && v.decoded > at + 1) {
         /* sample's answer where the decoder already stands past at + 1 */
         b = at + 2 == v.decoded ? v.value : v.previous;
         a = v.previous;
@@ -1390,7 +1445,8 @@ void Sound::start_stream(uint32_t index, const uint8_t *data, uint32_t bytes)
     float a = sqrtf(2.0F) - cosf(6.283185307F * static_cast<float>(cutoff) /
                                  static_cast<float>(s.rate));
     float b = sqrtf(2.0F) - 1.0F;
-    float c = (a - sqrtf((a + b) * (a - b))) / b;
+    float disc = (a + b) * (a - b);
+    float c = (a - sqrtf(disc > 0.0F ? disc : 0.0F)) / b;
 
     s.k0 = static_cast<int16_t>(c * 8192.0F);
     s.k1 = static_cast<int16_t>(-(c * c * 4096.0F));
@@ -1427,6 +1483,10 @@ bool Sound::stream_decode(Stream &s)
         } else {
             memcpy(s.history, s.loop_history, sizeof s.history);
         }
+    }
+    if (s.channels == 0 || s.offset > s.bytes ||
+        block > (UINT32_MAX - s.offset) / (s.channels * ADX_BLOCK)) {
+        return false;
     }
     for (uint32_t ch = 0; ch < s.channels; ch++) {
         uint32_t at = s.offset + (block * s.channels + ch) * ADX_BLOCK;
@@ -1771,10 +1831,323 @@ static inline int32_t clamp_gain_q15(float g)
     return static_cast<int32_t>(g + 0.5F);
 }
 
-void Sound::pcm_cache_clear()
+bool Sound::pcm_is_hw_pinned(const int16_t *pcm) const
 {
+    if (!voices_external_ || pcm == nullptr) {
+        return false;
+    }
+    for (uint32_t i = 0; i < HW_VOICES; i++) {
+        int8_t vi = hw_slots_[i];
+
+        if (vi >= 0 && vi < static_cast<int8_t>(VOICES) &&
+            voices_[vi].on && voices_[vi].hw_slot == static_cast<int8_t>(i) &&
+            voices_[vi].hw_pcm == pcm) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Sound::pcm_release_ptr(int16_t *pcm, bool defer)
+{
+    if (pcm == nullptr) {
+        return;
+    }
+    if (defer && voices_external_ && deferred_pcm_free_count_ < 64) {
+        deferred_pcm_frees_[deferred_pcm_free_count_++] = pcm;
+        return;
+    }
+    if (pcm_free_ != nullptr) {
+        pcm_free_(pcm);
+    } else {
+        free(pcm);
+    }
+}
+
+void Sound::drain_deferred_pcm_frees()
+{
+    for (uint32_t i = 0; i < deferred_pcm_free_count_; i++) {
+        if (pcm_free_ != nullptr) {
+            pcm_free_(deferred_pcm_frees_[i]);
+        } else {
+            free(deferred_pcm_frees_[i]);
+        }
+        deferred_pcm_frees_[i] = nullptr;
+    }
+    deferred_pcm_free_count_ = 0;
+}
+
+void Sound::hw_release_voice(Voice &v)
+{
+    if (v.hw_slot >= 0 && v.hw_slot < static_cast<int8_t>(HW_VOICES)) {
+        uint32_t vi = static_cast<uint32_t>(&v - voices_);
+
+        if (hw_slots_[v.hw_slot] == static_cast<int8_t>(vi)) {
+            hw_slots_[v.hw_slot] = -1;
+        }
+    }
+    v.hw_slot = -1;
+    v.hw_pcm = nullptr;
+}
+
+void Sound::hw_detach_pcm(const int16_t *pcm)
+{
+    for (uint32_t i = 0; i < HW_VOICES; i++) {
+        int8_t vi = hw_slots_[i];
+
+        if (vi >= 0 && vi < static_cast<int8_t>(VOICES) &&
+            voices_[vi].hw_pcm == pcm) {
+            voices_[vi].hw_slot = -1;
+            voices_[vi].hw_pcm = nullptr;
+            hw_slots_[i] = -1;
+        }
+    }
+}
+
+int8_t Sound::hw_claim_slot(Voice &v, const int16_t *pcm)
+{
+    uint32_t vi = static_cast<uint32_t>(&v - voices_);
+
+    for (uint32_t i = 0; i < HW_VOICES; i++) {
+        int8_t cur = hw_slots_[i];
+
+        if (cur < 0 || !voices_[cur].on || voices_[cur].hw_slot != static_cast<int8_t>(i)) {
+            hw_slots_[i] = static_cast<int8_t>(vi);
+            v.hw_slot = static_cast<int8_t>(i);
+            v.hw_pcm = pcm;
+            uint32_t pos = v.position > 0.0 ? static_cast<uint32_t>(v.position) : 0U;
+
+            if (pos >= v.loop_end) {
+                pos = v.loops ? v.loop_start : (v.loop_end > 0 ? v.loop_end - 1U : 0U);
+            }
+            v.hw_start_pos = pos;
+            return static_cast<int8_t>(i);
+        }
+    }
+    return -1;
+}
+
+void Sound::advance_hw_voice(Voice &v, uint32_t count)
+{
+    if (!v.on || count == 0) {
+        return;
+    }
+    double next_pos = v.position + v.step * static_cast<double>(count);
+
+    if (v.loops) {
+        double loop_len = static_cast<double>(v.loop_end - v.loop_start);
+
+        if (loop_len > 0.0 && next_pos >= static_cast<double>(v.loop_end)) {
+            double past = next_pos - static_cast<double>(v.loop_end);
+
+            next_pos = static_cast<double>(v.loop_start) + fmod(past, loop_len);
+        }
+    } else if (next_pos >= static_cast<double>(v.loop_end)) {
+        v.position = static_cast<double>(v.loop_end);
+        v.on = false;
+        hw_release_voice(v);
+        return;
+    }
+    v.position = next_pos;
+
+    double rem = static_cast<double>(count);
+
+    while (rem > 0.0 && v.on) {
+        if (v.phase == PHASE_ATTACK) {
+            if (v.attack <= 0.0) {
+                break;
+            }
+            double need = v.level / v.attack;
+
+            if (need <= rem) {
+                v.level = 0.0;
+                v.phase = PHASE_DECAY1;
+                rem -= need;
+            } else {
+                v.level -= v.attack * rem;
+                rem = 0.0;
+            }
+        } else if (v.phase == PHASE_DECAY1) {
+            if (v.decay1 <= 0.0 || v.level >= v.decay_level) {
+                if (v.level >= v.decay_level) {
+                    v.phase = PHASE_DECAY2;
+                    continue;
+                }
+                break;
+            }
+            double need = (v.decay_level - v.level) / v.decay1;
+
+            if (need <= rem) {
+                v.level = v.decay_level;
+                v.phase = PHASE_DECAY2;
+                rem -= need;
+            } else {
+                v.level += v.decay1 * rem;
+                rem = 0.0;
+            }
+        } else if (v.phase == PHASE_DECAY2) {
+            v.level += v.decay2 * rem;
+            rem = 0.0;
+        } else {
+            v.level += v.release * rem;
+            rem = 0.0;
+        }
+        if (v.level >= LEVELS - 1 && v.phase != PHASE_ATTACK) {
+            v.level = LEVELS - 1;
+            v.on = false;
+            hw_release_voice(v);
+            break;
+        }
+    }
+    if (v.pitch_depth != 0.0 || v.level_depth != 0.0) {
+        v.lfo += v.lfo_step * static_cast<double>(count);
+        if (v.lfo >= 1.0) {
+            v.lfo -= floor(v.lfo);
+        }
+    }
+    if (v.filtered && v.on) {
+        double frem = static_cast<double>(count);
+
+        while (frem > 0.0) {
+            int fp = v.filter_phase > PHASE_RELEASE ? PHASE_RELEASE : v.filter_phase;
+            double target = v.cutoffs[fp + 1];
+            double rate = v.filter_rates[fp];
+
+            if (v.cutoff == target) {
+                if (fp < PHASE_DECAY2) {
+                    v.filter_phase++;
+                    continue;
+                }
+                break;
+            }
+            if (rate <= 0.0) {
+                break;
+            }
+            double dist = v.cutoff < target ? (target - v.cutoff) : (v.cutoff - target);
+            double need = dist / rate;
+
+            if (need <= frem) {
+                v.cutoff = target;
+                frem -= need;
+                if (fp < PHASE_DECAY2) {
+                    v.filter_phase++;
+                } else {
+                    break;
+                }
+            } else {
+                v.cutoff = v.cutoff < target ? (v.cutoff + rate * frem)
+                                             : (v.cutoff - rate * frem);
+                frem = 0.0;
+            }
+        }
+        int at = static_cast<int>(v.cutoff);
+
+        if (at != v.filter_at) {
+            double f = filter_f(at);
+
+            v.filter_gain = f * f;
+            v.filter_b1 = 2.0 - f * v.damping - f * f;
+            v.filter_b2 = 1.0 - f * v.damping;
+            v.filter_at = at;
+        }
+    }
+}
+
+void Sound::hw_voice_snapshot(VoiceHwInfo out[HW_VOICES]) const
+{
+    for (uint32_t i = 0; i < HW_VOICES; i++) {
+        out[i] = VoiceHwInfo{};
+        if (!voices_external_) {
+            continue;
+        }
+        int8_t vi = hw_slots_[i];
+
+        if (vi < 0 || vi >= static_cast<int8_t>(VOICES)) {
+            continue;
+        }
+        const Voice &v = voices_[vi];
+
+        if (!v.on || v.hw_slot != static_cast<int8_t>(i) || v.hw_pcm == nullptr) {
+            continue;
+        }
+        double lvl = v.level < 0.0 ? 0.0 : (v.level >= LEVELS - 1 ? LEVELS - 1 : v.level);
+        float g = v.gain * envelope_gain(lvl) * MASTER;
+        double pitch_mul = 1.0;
+
+        if (v.pitch_depth != 0.0 || v.level_depth != 0.0) {
+            const double p = v.lfo;
+            auto wave = [p](int kind, bool both) {
+                switch (kind) {
+                case WAVE_SAW:
+                    return both ? 2.0 * p - 1.0 : 1.0 - p;
+                case WAVE_SQUARE:
+                    return p < 0.5 ? 1.0 : (both ? -1.0 : 0.0);
+                case WAVE_TRIANGLE:
+                    if (!both) {
+                        return p < 0.5 ? 1.0 - 2.0 * p : 2.0 * p - 1.0;
+                    }
+                    return p < 0.25 ? 4.0 * p : (p < 0.75 ? 2.0 - 4.0 * p : 4.0 * p - 4.0);
+                default:
+                    return 0.0;
+                }
+            };
+
+            if (v.pitch_depth != 0.0) {
+                double swing = wave(v.pitch_wave, true);
+
+                if (swing != 0.0) {
+                    pitch_mul = exp2f(static_cast<float>(swing * v.pitch_depth / 1200.0));
+                }
+            }
+            if (v.level_depth != 0.0) {
+                double fall = wave(v.level_wave, false);
+
+                if (fall != 0.0) {
+                    g *= expf(static_cast<float>(-fall * v.level_depth * 0.11512925464970228));
+                }
+            }
+        }
+        float hz = static_cast<float>(v.step * pitch_mul * RATE);
+
+        if (!(hz >= 100.0F && hz <= 192000.0F)) {
+            continue;
+        }
+        out[i].active = true;
+        out[i].loops = v.loops;
+        out[i].filtered = v.filtered;
+        out[i].age = v.age;
+        out[i].pcm = v.hw_pcm;
+        out[i].start_pos = v.hw_start_pos;
+        out[i].loop_start = v.loop_start;
+        out[i].loop_end = v.loop_end;
+        out[i].rate = hz;
+        out[i].left = g * v.direct_left;
+        out[i].right = g * v.direct_right;
+        if (v.filtered) {
+            int at = v.filter_at >= 0 ? v.filter_at : static_cast<int>(v.cutoff);
+            double f = filter_f(at);
+
+            out[i].filter_at = at;
+            out[i].fg = static_cast<float>(f * f);
+            out[i].fb1 = static_cast<float>(2.0 - f * v.damping - f * f);
+            out[i].fb2 = static_cast<float>(1.0 - f * v.damping);
+        }
+    }
+}
+
+void Sound::pcm_cache_clear(bool defer)
+{
+    for (uint32_t i = 0; i < HW_VOICES; i++) {
+        int8_t vi = hw_slots_[i];
+
+        if (vi >= 0 && vi < static_cast<int8_t>(VOICES)) {
+            voices_[vi].hw_slot = -1;
+            voices_[vi].hw_pcm = nullptr;
+        }
+        hw_slots_[i] = -1;
+    }
     for (PcmCacheEntry &e : pcm_cache_) {
-        free(e.pcm);
+        pcm_release_ptr(e.pcm, defer);
         e = PcmCacheEntry{};
     }
     pcm_cache_bytes_ = 0;
@@ -1787,8 +2160,13 @@ void Sound::pcm_cache_invalidate(uint32_t addr, uint32_t bytes)
 
     for (PcmCacheEntry &e : pcm_cache_) {
         if (e.pcm != nullptr && e.start < end && e.start + e.byte_len > addr) {
+            bool pinned = pcm_is_hw_pinned(e.pcm);
+
+            if (pinned) {
+                hw_detach_pcm(e.pcm);
+            }
             pcm_cache_bytes_ -= e.pcm_bytes;
-            free(e.pcm);
+            pcm_release_ptr(e.pcm, pinned);
             e = PcmCacheEntry{};
         }
     }
@@ -1808,7 +2186,8 @@ inline int32_t clamp24(int32_t x)
 
 const int16_t *Sound::pcm_cache_get(const Voice &v)
 {
-    if (v.format != FORMAT_ADPCM) {
+    if (v.format != FORMAT_ADPCM && v.format != FORMAT_PCM16 &&
+        v.format != FORMAT_PCM8) {
         return nullptr;
     }
     if (v.loops) {
@@ -1816,75 +2195,112 @@ const int16_t *Sound::pcm_cache_get(const Voice &v)
             return nullptr;
         }
     } else {
-        if (v.loop_end <= 1 || v.loop_end > 32768U) {
+        if (v.loop_end <= 1 || v.loop_end > PCM_CACHE_MAX_SAMPLES) {
             return nullptr;
         }
     }
     const uint32_t loop_start_key = v.loops ? v.loop_start : UINT32_MAX;
-    const uint32_t byte_len = v.loop_end / 2 + 1;
+    const uint32_t byte_len = v.format == FORMAT_ADPCM   ? (v.loop_end / 2 + 1)
+                              : v.format == FORMAT_PCM16 ? (v.loop_end * 2)
+                                                         : v.loop_end;
 
-    if (v.start + byte_len >= SOUND_MEMORY) {
+    if (v.start + byte_len > SOUND_MEMORY) {
         return nullptr;
     }
     pcm_cache_clock_++;
-    PcmCacheEntry *victim = &pcm_cache_[0];
+    PcmCacheEntry *victim = nullptr;
 
     for (PcmCacheEntry &e : pcm_cache_) {
-        if (e.pcm != nullptr && e.start == v.start &&
+        if (e.pcm != nullptr && e.start == v.start && e.format == v.format &&
             e.loop_start == loop_start_key && e.loop_end == v.loop_end) {
             e.used = pcm_cache_clock_;
+            e.used_frame = pcm_cache_frame_;
             return e.pcm;
         }
         if (e.pcm == nullptr) {
             victim = &e;
-        } else if (victim->pcm != nullptr && e.used < victim->used) {
+        } else if ((victim == nullptr || victim->pcm != nullptr) &&
+                   e.used_frame != pcm_cache_frame_ &&
+                   !pcm_is_hw_pinned(e.pcm) &&
+                   (victim == nullptr || e.used < victim->used)) {
             victim = &e;
         }
     }
     const uint32_t need_bytes = (v.loop_end + 1) * sizeof(int16_t);
 
-    /* Evict oldest entries until total cached PCM stays under PCM_CACHE_MAX_BYTES. */
+    /* Never evict entries actively used in this render block or pinned by
+     * hardware NDSP channels 3..23. */
+    uint32_t evictable_bytes = 0;
+
+    for (const PcmCacheEntry &e : pcm_cache_) {
+        if (e.pcm != nullptr && e.used_frame != pcm_cache_frame_ &&
+            !pcm_is_hw_pinned(e.pcm)) {
+            evictable_bytes += e.pcm_bytes;
+        }
+    }
+    if (pcm_cache_bytes_ - evictable_bytes + need_bytes > PCM_CACHE_MAX_BYTES ||
+        victim == nullptr) {
+        return nullptr;
+    }
+    /* Evict oldest unpinned entries until total cached PCM stays under budget. */
     while (pcm_cache_bytes_ + need_bytes > PCM_CACHE_MAX_BYTES) {
         PcmCacheEntry *oldest = nullptr;
 
         for (PcmCacheEntry &e : pcm_cache_) {
-            if (e.pcm != nullptr && (oldest == nullptr || e.used < oldest->used)) {
+            if (e.pcm != nullptr && e.used_frame != pcm_cache_frame_ &&
+                !pcm_is_hw_pinned(e.pcm) &&
+                (oldest == nullptr || e.used < oldest->used)) {
                 oldest = &e;
             }
         }
         if (oldest == nullptr) {
-            break;
+            return nullptr;
         }
         pcm_cache_bytes_ -= oldest->pcm_bytes;
-        free(oldest->pcm);
+        pcm_release_ptr(oldest->pcm, false);
         *oldest = PcmCacheEntry{};
         victim = oldest;
     }
-    auto *pcm = static_cast<int16_t *>(malloc(need_bytes));
+    auto *pcm = static_cast<int16_t *>(
+        pcm_alloc_ != nullptr ? pcm_alloc_(need_bytes) : malloc(need_bytes));
 
     if (pcm == nullptr) {
         return nullptr;
     }
     const uint8_t *mem = memory_ + v.start;
-    int32_t val = 0, q = ADPCM_LEAST;
 
-    for (uint32_t n = 0; n < v.loop_end; n++) {
-        uint32_t code = (mem[n >> 1] >> ((n & 1) << 2)) & 15;
+    if (v.format == FORMAT_ADPCM) {
+        int32_t val = 0, q = ADPCM_LEAST;
 
-        adpcm_decode(code, val, q);
-        pcm[n] = static_cast<int16_t>(val);
+        for (uint32_t n = 0; n < v.loop_end; n++) {
+            uint32_t code = (mem[n >> 1] >> ((n & 1) << 2)) & 15;
+
+            adpcm_decode(code, val, q);
+            pcm[n] = static_cast<int16_t>(val);
+        }
+    } else if (v.format == FORMAT_PCM16) {
+        memcpy(pcm, mem, v.loop_end * sizeof(int16_t));
+    } else {
+        for (uint32_t n = 0; n < v.loop_end; n++) {
+            pcm[n] = static_cast<int16_t>(static_cast<int8_t>(mem[n]) << 8);
+        }
     }
     pcm[v.loop_end] = v.loops ? pcm[v.loop_start] : pcm[v.loop_end - 1];
+    if (pcm_flush_ != nullptr) {
+        pcm_flush_(pcm, need_bytes);
+    }
     if (victim->pcm != nullptr) {
         pcm_cache_bytes_ -= victim->pcm_bytes;
-        free(victim->pcm);
+        pcm_release_ptr(victim->pcm, false);
     }
     victim->start = v.start;
+    victim->format = v.format;
     victim->loop_start = loop_start_key;
     victim->loop_end = v.loop_end;
     victim->byte_len = byte_len;
     victim->pcm_bytes = need_bytes;
     victim->used = pcm_cache_clock_;
+    victim->used_frame = pcm_cache_frame_;
     victim->pcm = pcm;
     pcm_cache_bytes_ += need_bytes;
     return pcm;
@@ -2245,7 +2661,7 @@ void Sound::voice_block_run(Voice &v, int32_t *__restrict left, int32_t *__restr
             for (uint32_t k = run_count; k < count && v.on; k++) {
                 float fl = 0.0F, fr = 0.0F;
 
-                voice_frame(v, fl, fr);
+                voice_frame(v, fl, fr, cached_pcm);
                 left[k] += static_cast<int32_t>(fl * (MASTER * ACC_OUT_SCALE));
                 right[k] += static_cast<int32_t>(fr * (MASTER * ACC_OUT_SCALE));
             }
@@ -2256,7 +2672,7 @@ void Sound::voice_block_run(Voice &v, int32_t *__restrict left, int32_t *__restr
         for (uint32_t k = 0; k < count && v.on; k++) {
             float fl = 0.0F, fr = 0.0F;
 
-            voice_frame(v, fl, fr);
+            voice_frame(v, fl, fr, cached_pcm);
             left[k] += static_cast<int32_t>(fl * (MASTER * ACC_OUT_SCALE));
             right[k] += static_cast<int32_t>(fr * (MASTER * ACC_OUT_SCALE));
         }
@@ -2284,7 +2700,7 @@ void Sound::voice_block_run(Voice &v, int32_t *__restrict left, int32_t *__restr
         for (uint32_t k = 0; k < count && v.on; k++) {
             float fl = 0.0F, fr = 0.0F;
 
-            voice_frame(v, fl, fr);
+            voice_frame(v, fl, fr, cached_pcm);
             left[k] += static_cast<int32_t>(fl * (MASTER * ACC_OUT_SCALE));
             right[k] += static_cast<int32_t>(fr * (MASTER * ACC_OUT_SCALE));
         }
@@ -2335,7 +2751,49 @@ void Sound::voice_block_run(Voice &v, int32_t *__restrict left, int32_t *__restr
         const int32_t gr_q = clamp_gain_q15(scale * to_right);
 
         if (gl_q != 0 || gr_q != 0) {
-            if (v.format == FORMAT_ADPCM) {
+            if (cached_pcm != nullptr) {
+                if (v.loop_end < 131071U) {
+                    uint32_t pos = static_cast<uint32_t>(v.position * 32768.0);
+                    const uint32_t adv = static_cast<uint32_t>(advance * 32768.0 + 0.5);
+
+                    if (gl_q == gr_q) {
+                        for (uint32_t k = 0; k < fast_n; k++) {
+                            uint32_t at = pos >> 15;
+                            int32_t frac = static_cast<int32_t>(pos & 0x7fffU);
+                            int32_t a = cached_pcm[at];
+                            int32_t x = a + (((cached_pcm[at + 1] - a) * frac) >> 15);
+                            int32_t m = (x * gl_q) >> ACC_SHIFT;
+
+                            left[k] += m;
+                            right[k] += m;
+                            pos += adv;
+                        }
+                    } else {
+                        for (uint32_t k = 0; k < fast_n; k++) {
+                            uint32_t at = pos >> 15;
+                            int32_t frac = static_cast<int32_t>(pos & 0x7fffU);
+                            int32_t a = cached_pcm[at];
+                            int32_t x = a + (((cached_pcm[at + 1] - a) * frac) >> 15);
+
+                            left[k] += (x * gl_q) >> ACC_SHIFT;
+                            right[k] += (x * gr_q) >> ACC_SHIFT;
+                            pos += adv;
+                        }
+                    }
+                    pos_fp = static_cast<uint64_t>(pos) << 17;
+                } else {
+                    for (uint32_t k = 0; k < fast_n; k++) {
+                        uint32_t at = static_cast<uint32_t>(pos_fp >> 32);
+                        int32_t frac15 = static_cast<int32_t>(static_cast<uint32_t>(pos_fp) >> 17);
+                        int32_t a = cached_pcm[at];
+                        int32_t x = a + (((cached_pcm[at + 1] - a) * frac15) >> 15);
+
+                        left[k] += (x * gl_q) >> ACC_SHIFT;
+                        right[k] += (x * gr_q) >> ACC_SHIFT;
+                        pos_fp += adv_fp;
+                    }
+                }
+            } else if (v.format == FORMAT_ADPCM) {
                 const bool check_loop = v.loops && !v.loop_saved;
                 const uint32_t lstart = v.loop_start;
 
@@ -2685,7 +3143,7 @@ void Sound::voice_block_run(Voice &v, int32_t *__restrict left, int32_t *__restr
     for (uint32_t k = fast_n; k < count && v.on; k++) {
         float fl = 0.0F, fr = 0.0F;
 
-        voice_frame(v, fl, fr);
+        voice_frame(v, fl, fr, cached_pcm);
         left[k] += static_cast<int32_t>(fl * (MASTER * ACC_OUT_SCALE));
         right[k] += static_cast<int32_t>(fr * (MASTER * ACC_OUT_SCALE));
     }
@@ -2843,14 +3301,50 @@ void Sound::render_blocks(int16_t *out, uint32_t frames)
         }
         memset(left, 0, n * sizeof left[0]);
         memset(right, 0, n * sizeof right[0]);
+        pcm_cache_frame_++;
         for (uint32_t i = 0; i < active_voice_count_;) {
             Voice &v = voices_[active_voices_[i]];
+            bool hw_handled = false;
 
-            voice_block(v, left, right, n);
-            sa3ds_mix_voices += n;
+            if (voices_external_) {
+                const double hz = v.step * RATE;
+                const bool lfo_ok =
+                    (v.pitch_depth == 0.0 && v.level_depth == 0.0) ||
+                    (v.lfo_step * RATE <= 12.0 &&
+                     (v.pitch_depth == 0.0 || v.pitch_wave < 3) &&
+                     (v.level_depth == 0.0 || v.level_wave < 3));
+                const bool hw_ok =
+                    lfo_ok &&
+                    (v.format == FORMAT_ADPCM || v.format == FORMAT_PCM16 ||
+                     v.format == FORMAT_PCM8) &&
+                    hz >= 100.0 && hz <= 192000.0 &&
+                    (v.loops ? (v.loop_end > v.loop_start && (v.loop_end - v.loop_start) >= 32U)
+                             : (v.loop_end >= 64U));
+
+                if (v.hw_slot >= 0) {
+                    if (hw_ok && v.hw_pcm != nullptr) {
+                        advance_hw_voice(v, n);
+                        hw_handled = true;
+                    } else {
+                        hw_release_voice(v);
+                    }
+                } else if (hw_ok && (v.phase != PHASE_ATTACK || v.attack >= LEVELS - 1)) {
+                    const int16_t *pcm = pcm_cache_get(v);
+
+                    if (pcm != nullptr && hw_claim_slot(v, pcm) >= 0) {
+                        advance_hw_voice(v, n);
+                        hw_handled = true;
+                    }
+                }
+            }
+            if (!hw_handled) {
+                voice_block(v, left, right, n);
+                sa3ds_mix_voices += n;
+            }
             if (v.on) {
                 i++;
             } else {
+                hw_release_voice(v);
                 active_voice_count_--;
                 memmove(active_voices_ + i, active_voices_ + i + 1,
                         active_voice_count_ - i);
@@ -2861,11 +3355,12 @@ void Sound::render_blocks(int16_t *out, uint32_t frames)
                 stream_block(s, left, right, n);
             }
         }
-        uint32_t *out32 = reinterpret_cast<uint32_t *>(out + 2 * f);
         for (uint32_t k = 0; k < n; k++) {
             uint32_t lo = static_cast<uint16_t>(clamp16(left[k] >> OUT_SHIFT));
             uint32_t hi = static_cast<uint16_t>(clamp16(right[k] >> OUT_SHIFT));
-            out32[k] = lo | (hi << 16);
+            uint32_t pair = lo | (hi << 16);
+
+            memcpy(out + 2 * (f + k), &pair, sizeof pair);
         }
         sa3ds_mix_frames += n;
         f += n;
@@ -2884,6 +3379,7 @@ Sound::StreamHwInfo Sound::stream_hw_info(uint32_t index) const
     const Stream &s = streams_[index];
 
     info.playing = s.playing;
+    info.ending = s.ending;
     info.mono = mono_;
     info.rate = s.rate;
     info.channels = s.channels;
@@ -2916,23 +3412,65 @@ uint32_t Sound::stream_pull(uint32_t index, int16_t *out, uint32_t frames)
             if (s.lead < 0.0) {
                 s.lead = 0.0;
             }
+        } else {
+            s.lead = 0.0;
         }
     }
     while (written < frames) {
-        int16_t pair[STREAM_CHANNELS] = {0, 0};
-
-        if (!stream_take(s, pair)) {
+        if (s.loops && s.next >= s.loop_end) {
+            s.next = s.loop_start;
+            s.block_at = ~0U;
+        }
+        if (!s.loops && s.next >= s.samples) {
             s.playing = false;
             s.ending = true;
+            stream_close(s);
             break;
         }
-        if (s.channels == 2) {
-            out[written * 2] = pair[0];
-            out[written * 2 + 1] = pair[1];
-        } else {
-            out[written] = pair[0];
+        if (s.block_at == ~0U || s.next < s.block_at ||
+            s.next >= s.block_at + ADX_CODES) {
+            if (!stream_decode(s)) {
+                s.playing = false;
+                s.ending = true;
+                stream_close(s);
+                break;
+            }
         }
-        written++;
+        const uint32_t in_blk = s.next - s.block_at;
+        const uint32_t blk_rem = ADX_CODES - in_blk;
+        const uint32_t end_at = s.loops ? s.loop_end : s.samples;
+        const uint32_t end_rem = end_at - s.next;
+        uint32_t chunk = frames - written;
+
+        if (blk_rem < chunk) {
+            chunk = blk_rem;
+        }
+        if (end_rem < chunk) {
+            chunk = end_rem;
+        }
+        if (s.channels == 2) {
+            const int16_t *__restrict b0 = s.block[0] + in_blk;
+            const int16_t *__restrict b1 = s.block[1] + in_blk;
+            int16_t *__restrict dst = out + written * 2;
+
+            if (mono_) {
+                for (uint32_t k = 0; k < chunk; k++) {
+                    int16_t m = static_cast<int16_t>(
+                        clamp16(static_cast<int32_t>(b0[k]) + static_cast<int32_t>(b1[k])));
+                    dst[k * 2] = m;
+                    dst[k * 2 + 1] = m;
+                }
+            } else {
+                for (uint32_t k = 0; k < chunk; k++) {
+                    dst[k * 2] = b0[k];
+                    dst[k * 2 + 1] = b1[k];
+                }
+            }
+        } else {
+            memcpy(out + written, s.block[0] + in_blk, chunk * sizeof(int16_t));
+        }
+        s.next += chunk;
+        written += chunk;
     }
     return written;
 }

@@ -11,6 +11,11 @@ namespace pc {
 
 class Dsp {
 public:
+    Dsp() = default;
+    ~Dsp();
+    Dsp(const Dsp &) = delete;
+    Dsp &operator=(const Dsp &) = delete;
+
     /* the ring's least words, 8K, and its most, 64K */
     static constexpr uint32_t RING_LEAST = 1U << 13;
     static constexpr uint32_t RING = 1U << 16;
@@ -65,7 +70,10 @@ private:
     int32_t temp_[128] = {};
     int32_t mems_[32] = {};
     int32_t mixs_[16] = {};
-    uint16_t ring_[RING] = {};
+    /* Lazy-allocated on Dsp::load() so Old 3DS does not burn 128 KB of heap
+     * while the AICA DSP is unused (effects bypassed / 0 DSP steps). */
+    uint16_t *ring_ = nullptr;
+    uint32_t ring_size_ = 0;
     uint32_t ring_mask_ = RING - 1;
     uint32_t dec_ = 0;
     bool running_ = false;

@@ -107,6 +107,7 @@ struct player {
 
 /* the texture each picture takes in turn, in its texels */
 static uint16_t *texels;
+static size_t texels_room;
 static NJS_TEXINFO movie_info;
 static NJS_TEXNAME movie_name;
 static NJS_TEXLIST movie_texlist = {&movie_name, 1};
@@ -227,14 +228,18 @@ static int movie_open(struct player *p, const char *name)
 #ifdef SA_3DS
     /* Large unsplit SFDs (e.g. SAH448_6.SFD, 47 MB) cannot fit in the Old 3DS
      * heap; reject cleanly before allocating demux buffers. */
-    if ((size_t)size > (8U << 20)) {
+    if ((size_t)size > (4U << 20)) {
         fclose(file);
         return 0;
     }
 #endif
     in = plm_buffer_create_with_file(file, 1);
-    if (!in) {
-        fclose(file);
+    if (!in || !in->bytes) {
+        if (in) {
+            plm_buffer_destroy(in);
+        } else {
+            fclose(file);
+        }
         return 0;
     }
     demux = plm_demux_create(in, 1);
@@ -242,9 +247,12 @@ static int movie_open(struct player *p, const char *name)
         plm_buffer_destroy(in);
         return 0;
     }
-    video = plm_buffer_create_for_appending((size_t)size > (512U << 10) ? (size_t)size / 2U : (size_t)size);
+    {
+        size_t init_video = (size_t)size > (512U << 10) ? ((size_t)size * 3U) / 4U : (size_t)size;
+        video = plm_buffer_create_for_appending(init_video);
+    }
     p->adx = malloc(adx_room);
-    if (!video || !p->adx) {
+    if (!video || !video->bytes || !p->adx) {
         plm_demux_destroy(demux);
         if (video) {
             plm_buffer_destroy(video);
@@ -253,20 +261,45 @@ static int movie_open(struct player *p, const char *name)
         p->adx = NULL;
         return 0;
     }
+    int video_failed = 0;
+    int adx_failed = 0;
     while ((packet = plm_demux_decode(demux))) {
         if (packet->type == PLM_DEMUX_PACKET_VIDEO_1) {
+            if (video->length + packet->length > video->capacity) {
+                size_t need = video->length + packet->length;
+                size_t grown = video->capacity + video->capacity / 4U;
+                size_t target = grown > need ? grown : need + (64U << 10);
+                uint8_t *more = realloc(video->bytes, target);
+
+                if (!more && target > need) {
+                    target = need;
+                    more = realloc(video->bytes, target);
+                }
+                if (!more) {
+                    video_failed = 1;
+                    break;
+                }
+                video->bytes = more;
+                video->capacity = target;
+            }
             plm_buffer_write(video, packet->data, packet->length);
-        } else if (packet->type == PLM_DEMUX_PACKET_AUDIO_1) {
+        } else if (packet->type == PLM_DEMUX_PACKET_AUDIO_1 && !adx_failed) {
             if (adx_bytes + packet->length > adx_room) {
                 size_t next = adx_bytes + packet->length;
                 size_t grown = adx_room + adx_room / 2U;
                 size_t target = grown > next ? grown : next + (64U << 10);
                 uint8_t *more = realloc(p->adx, target);
 
+                if (!more && target > next) {
+                    target = next;
+                    more = realloc(p->adx, target);
+                }
                 if (!more) {
                     free(p->adx);
                     p->adx = NULL;
+                    adx_bytes = 0;
                     adx_room = 0;
+                    adx_failed = 1;
                     continue;
                 }
                 p->adx = more;
@@ -279,6 +312,12 @@ static int movie_open(struct player *p, const char *name)
         }
     }
     plm_demux_destroy(demux);
+    if (video_failed) {
+        plm_buffer_destroy(video);
+        free(p->adx);
+        p->adx = NULL;
+        return 0;
+    }
     if (video->bytes && video->length > 0 && video->length < video->capacity) {
         uint8_t *tight = realloc(video->bytes, video->length);
 
@@ -318,6 +357,9 @@ static void movie_close(struct player *p)
         plm_video_destroy(p->video);
     }
     free(p->adx);
+    free(texels);
+    texels = NULL;
+    texels_room = 0;
     memset(p, 0, sizeof *p);
 }
 
@@ -350,7 +392,22 @@ static void movie_picture(struct player *p, int number)
     }
     w = (int)frame->width;
     h = (int)frame->height;
-    texels = realloc(texels, (size_t)w * (size_t)h * 2);
+    if (w < 2 || h < 2 || (w & 1) != 0) {
+        return;
+    }
+    {
+        size_t need = (size_t)w * (size_t)h * 2U;
+
+        if (need > texels_room) {
+            uint16_t *more = realloc(texels, need);
+
+            if (!more) {
+                return;
+            }
+            texels = more;
+            texels_room = need;
+        }
+    }
     for (int y = 0; y < h; y++) {
         const uint8_t *luma = frame->y.data + y * frame->y.width;
         const uint8_t *u = frame->cb.data + (y / 2) * frame->cb.width;

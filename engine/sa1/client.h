@@ -9,6 +9,8 @@
 #include <map>
 #include <set>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "disc.h"
@@ -18,6 +20,215 @@
 #include "sa_pc.h"
 
 namespace pc {
+
+/* Open-addressed flat hash table for Client ID/handle maps: eliminates
+ * per-node RB-tree heap allocations and pointer-chasing cache misses on
+ * ARM11's 16 KB L1D while keeping std::map-compatible iteration and erase. */
+template <typename K, typename V>
+class FlatMap {
+public:
+    struct Entry {
+        K first{};
+        V second{};
+    };
+
+    template <bool IsConst>
+    class Iter {
+    public:
+        using Ref = typename std::conditional<IsConst, const Entry &, Entry &>::type;
+        using Ptr = typename std::conditional<IsConst, const Entry *, Entry *>::type;
+
+        Iter(FlatMap *map, size_t idx) : map_(map), idx_(idx) { skip(); }
+        Iter(const FlatMap *map, size_t idx) : map_(const_cast<FlatMap *>(map)), idx_(idx) { skip(); }
+
+        Ref operator*() const { return map_->entries_[idx_]; }
+        Ptr operator->() const { return &map_->entries_[idx_]; }
+        Iter &operator++()
+        {
+            idx_++;
+            skip();
+            return *this;
+        }
+        bool operator==(const Iter &o) const { return idx_ == o.idx_; }
+        bool operator!=(const Iter &o) const { return idx_ != o.idx_; }
+        size_t slot() const { return idx_; }
+
+    private:
+        void skip()
+        {
+            while (map_ != nullptr && idx_ < map_->states_.size() && map_->states_[idx_] != LIVE) {
+                idx_++;
+            }
+        }
+        FlatMap *map_ = nullptr;
+        size_t idx_ = 0;
+    };
+
+    using iterator = Iter<false>;
+    using const_iterator = Iter<true>;
+
+    size_t size() const { return live_; }
+    bool empty() const { return live_ == 0; }
+    size_t capacity() const { return states_.size(); }
+    uint32_t rehash_gen() const { return rehash_gen_; }
+
+    iterator begin() { return iterator(this, 0); }
+    iterator end() { return iterator(this, states_.size()); }
+    const_iterator begin() const { return const_iterator(this, 0); }
+    const_iterator end() const { return const_iterator(this, states_.size()); }
+
+    void clear()
+    {
+        entries_.clear();
+        states_.clear();
+        live_ = 0;
+        tombs_ = 0;
+        rehash_gen_++;
+    }
+
+    iterator find(K key)
+    {
+        size_t idx = locate(key);
+
+        return idx < states_.size() ? iterator(this, idx) : end();
+    }
+
+    const_iterator find(K key) const
+    {
+        size_t idx = locate(key);
+
+        return idx < states_.size() ? const_iterator(this, idx) : end();
+    }
+
+    V &operator[](K key)
+    {
+        if (states_.empty() || (live_ + tombs_ + 1) * 10 >= states_.size() * 7) {
+            size_t next = states_.empty() ? 32 : (live_ * 2 >= states_.size() ? states_.size() * 2 : states_.size());
+
+            rehash(next);
+        }
+        const size_t mask = states_.size() - 1;
+        size_t idx = hash_key(key) & mask;
+        size_t first_tomb = states_.size();
+
+        for (;;) {
+            uint8_t st = states_[idx];
+
+            if (st == EMPTY) {
+                size_t put = first_tomb < states_.size() ? first_tomb : idx;
+
+                if (states_[put] == TOMB) {
+                    tombs_--;
+                }
+                states_[put] = LIVE;
+                entries_[put].first = key;
+                entries_[put].second = V{};
+                live_++;
+                return entries_[put].second;
+            }
+            if (st == LIVE && entries_[idx].first == key) {
+                return entries_[idx].second;
+            }
+            if (st == TOMB && first_tomb == states_.size()) {
+                first_tomb = idx;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    void erase(iterator it)
+    {
+        size_t idx = it.slot();
+
+        if (idx < states_.size() && states_[idx] == LIVE) {
+            states_[idx] = TOMB;
+            entries_[idx].second = V{};
+            live_--;
+            tombs_++;
+        }
+    }
+
+    size_t erase(K key)
+    {
+        size_t idx = locate(key);
+
+        if (idx < states_.size()) {
+            states_[idx] = TOMB;
+            entries_[idx].second = V{};
+            live_--;
+            tombs_++;
+            return 1;
+        }
+        return 0;
+    }
+
+private:
+    static constexpr uint8_t EMPTY = 0;
+    static constexpr uint8_t LIVE = 1;
+    static constexpr uint8_t TOMB = 2;
+
+    static uint32_t hash_key(K k)
+    {
+        uint32_t x = static_cast<uint32_t>(k);
+
+        x = (x ^ (x >> 16)) * 0x45d9f3bU;
+        return x ^ (x >> 16);
+    }
+
+    size_t locate(K key) const
+    {
+        if (live_ == 0 || states_.empty()) {
+            return states_.size();
+        }
+        const size_t mask = states_.size() - 1;
+        size_t idx = hash_key(key) & mask;
+
+        for (;;) {
+            uint8_t st = states_[idx];
+
+            if (st == EMPTY) {
+                return states_.size();
+            }
+            if (st == LIVE && entries_[idx].first == key) {
+                return idx;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    void rehash(size_t new_cap)
+    {
+        std::vector<Entry> old_entries = std::move(entries_);
+        std::vector<uint8_t> old_states = std::move(states_);
+
+        entries_.assign(new_cap, Entry{});
+        states_.assign(new_cap, EMPTY);
+        live_ = 0;
+        tombs_ = 0;
+        rehash_gen_++;
+        const size_t mask = new_cap - 1;
+
+        for (size_t i = 0; i < old_states.size(); i++) {
+            if (old_states[i] != LIVE) {
+                continue;
+            }
+            size_t idx = hash_key(old_entries[i].first) & mask;
+
+            while (states_[idx] == LIVE) {
+                idx = (idx + 1) & mask;
+            }
+            states_[idx] = LIVE;
+            entries_[idx] = std::move(old_entries[i]);
+            live_++;
+        }
+    }
+
+    std::vector<Entry> entries_;
+    std::vector<uint8_t> states_;
+    size_t live_ = 0;
+    size_t tombs_ = 0;
+    uint32_t rehash_gen_ = 0;
+};
 
 struct Mesh {
     std::vector<uint8_t> bytes; /* its model's, as its record holds them */
@@ -56,12 +267,12 @@ struct Palettes {
 
 /* what a capture names, by id, as its records give it */
 struct Names {
-    std::map<uint32_t, Mesh> meshes;
-    std::map<uint32_t, TextureRecord> textures;
-    std::map<uint32_t, sa_cap_material> materials;
-    std::map<uint32_t, MaterialList> material_lists;
-    std::map<uint32_t, sa_shade> shades;
-    std::map<uint32_t, sa_lights> lights; /* by the shade they're for */
+    FlatMap<uint32_t, Mesh> meshes;
+    FlatMap<uint32_t, TextureRecord> textures;
+    FlatMap<uint32_t, sa_cap_material> materials;
+    FlatMap<uint32_t, MaterialList> material_lists;
+    FlatMap<uint32_t, sa_shade> shades;
+    FlatMap<uint32_t, sa_lights> lights; /* by the shade they're for */
     Palettes palettes;
 };
 
@@ -147,7 +358,7 @@ public:
     uint32_t newest = 0;
     std::map<std::string, uint32_t> failures;
     /* each resource's bytes, lent until its SA_EVENT_RETIRED */
-    std::map<sa_handle, std::vector<uint8_t>> lent;
+    FlatMap<sa_handle, std::vector<uint8_t>> lent;
     std::vector<sa_handle> stale; /* released, not yet tried by a draw */
     std::set<uint32_t> shades_given; /* in the open picture */
     std::set<uint32_t> scene_shades; /* given to the open scene */
@@ -160,6 +371,7 @@ public:
     static constexpr uint32_t TEX_CACHE_SIZE = 1U << TEX_CACHE_BITS;
     struct MeshSlot {
         uint32_t id = SA_CAP_NONE;
+        uint32_t gen = 0;
         Mesh *mesh = nullptr;
     };
     struct HandleSlot {
@@ -173,6 +385,9 @@ public:
     uint32_t shade_seen_count = 0;
     uint32_t last_shade_id = SA_CAP_NONE;
     std::vector<sa_point> tri_scratch;
+#ifdef SA_3DS
+    std::vector<uint32_t> scene_mat_preload;
+#endif
     void clear_caches();
     bool in_scene = false; /* between SA_CAP_SCENE and SA_CAP_SCENE_END */
     Scenes scenes;

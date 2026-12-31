@@ -18,6 +18,8 @@
 .fvec light
 .fvec envrow[2]
 .fvec sel
+.fvec matclr
+.fvec ramp
 
 ; 127.5, 0, 255 and 1/256, then 1 and 0.5
 .constf scale(127.5, 0.0, 255.0, 0.00390625)
@@ -55,8 +57,22 @@
 	mul r7, sel.yyyy, r5
 	add r6, r6, r7
 	mov outtex, r6
-	; the entry: the dot scaled to 0 to 255 and floored
+	; dot(light, normal) in model space (light is pre-scaled by 1/LIT_NORMAL_SCALE)
 	dp3 r3.x, light, innrm
+	; Primary color for BATCH_WHITE / SA_MAT_CONSTANT / SA_SHADE_RAMP / SA_SHADE_LINEAR:
+	; outclr.rgb = matclr.rgb * clamp(ramp.y + mix(ramp.x*dot, max(0, ramp.x*dot), ramp.z), 0, 1)
+	mul r7.x, ramp.x, r3.x
+	max r7.y, scale.y, r7.x
+	add r7.z, r7.y, -r7.x
+	mul r7.z, ramp.z, r7.z
+	add r7.x, r7.x, r7.z
+	add r7.x, ramp.y, r7.x
+	max r7.x, scale.y, r7.x
+	min r7.x, one.x, r7.x
+	mul r7.xyz, matclr.xyz, r7.xxx
+	mov r7.w, matclr.w
+	mov outclr, r7
+	; the palette entry: the dot scaled to 0 to 255 and floored
 	mul r3.x, scale.x, r3.x
 	add r3.x, scale.x, r3.x
 	max r3.x, scale.y, r3.x
@@ -68,6 +84,5 @@
 	mov r3.y, light.w
 	mov r3.zw, scale.yy
 	mov outpal, r3
-	mov outclr, one.xxxx
 	end
 .end

@@ -15,6 +15,10 @@ void sa1_garden_snapshot(struct sa1_garden_view *view)
     int garden;
 
     view->count = 0;
+    if (!stage_in_play()) {
+        view->garden = -1;
+        return;
+    }
     if (IN_STAGE(STAGE_ALIFE_SS)) {
         garden = GARDEN_STATION_SQUARE;
     } else if (IN_STAGE(STAGE_ALIFE_EG)) {

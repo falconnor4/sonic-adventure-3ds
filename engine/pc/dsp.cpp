@@ -9,6 +9,7 @@
  * mems_ */
 #include "dsp.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 namespace pc {
@@ -69,6 +70,13 @@ int32_t unpack(uint16_t w)
 }
 
 } // namespace
+
+Dsp::~Dsp()
+{
+    free(ring_);
+    ring_ = nullptr;
+    ring_size_ = 0;
+}
 
 void Dsp::load(const uint8_t *image, uint32_t words)
 {
@@ -159,14 +167,24 @@ void Dsp::load(const uint8_t *image, uint32_t words)
     while (size < words && size < RING) {
         size <<= 1;
     }
+    if (ring_ == nullptr) {
+        ring_ = static_cast<uint16_t *>(malloc(RING * sizeof(uint16_t)));
+        if (ring_ == nullptr) {
+            running_ = false;
+            return;
+        }
+        ring_size_ = RING;
+    }
     ring_mask_ = size - 1;
     memset(temp_, 0, sizeof temp_);
     memset(mems_, 0, sizeof mems_);
     memset(mixs_, 0, sizeof mixs_);
     /* silence in the ring's float is pack(0), 0x6000. a word of 0 reads as
      * half the most, by its implied bit */
-    for (uint16_t &w : ring_) {
-        w = pack(0);
+    const uint16_t silent = pack(0);
+
+    for (uint32_t i = 0; i < ring_size_; i++) {
+        ring_[i] = silent;
     }
     dec_ = 0;
     running_ = true;
@@ -193,7 +211,7 @@ void Dsp::run(int32_t outputs[16])
     const uint32_t dec = dec_;
 
     memset(outputs, 0, 16 * sizeof outputs[0]);
-    if (!running_) {
+    if (!running_ || ring_ == nullptr) {
         return;
     }
     /* each step's choices come decoded from load, and the step reads them

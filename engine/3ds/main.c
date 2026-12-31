@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <3ds.h>
 
@@ -88,7 +89,12 @@ void native_report(const char *why)
     fprintf(stderr, "sa1: %s after %lu vsyncs: ", why, native_vsyncs);
     native_report_state(stderr);
     fflush(stderr);
+    if (log_file) {
+        fsync(fileno(log_file));
+    }
 }
+
+static volatile int clean_exit = 0;
 
 static void end_run(const char *why, int status) __attribute__((noreturn));
 void syBtExit(void) __attribute__((noreturn));
@@ -97,6 +103,7 @@ void syBtExit(void) __attribute__((noreturn));
  * goes back to the homebrew menu */
 static void end_run(const char *why, int status)
 {
+    clean_exit = 1;
     native_report(why);
     native_hook_run_end();
     if (native_play_close) {
@@ -475,17 +482,67 @@ static const char *fault_kind(ERRF_ExceptionType type)
     }
 }
 
+static void fault_hex(char *dst, uint32_t v)
+{
+    static const char hex[] = "0123456789abcdef";
+
+    for (int i = 7; i >= 0; i--) {
+        dst[i] = hex[v & 15];
+        v >>= 4;
+    }
+}
+
+static void fault_write_str(int fd, const char *s)
+{
+    size_t len = 0;
+
+    while (s[len] != '\0') {
+        len++;
+    }
+    if (len > 0) {
+        (void)write(fd, s, len);
+    }
+}
+
 static void fault(ERRF_ExceptionInfo *info, CpuRegisters *regs)
 {
-    native_log("sa1: %s at pc %08lx, address %08lx, lr %08lx, sp %08lx",
-               fault_kind(info->type), (unsigned long)regs->pc,
-               (unsigned long)info->far, (unsigned long)regs->lr,
-               (unsigned long)regs->sp);
-    for (int i = 0; i < 13; i++) {
-        native_log("  r%d %08lx", i, (unsigned long)regs->r[i]);
+    /* Lock-free raw write()+fsync() so faults never deadlock on newlib stdio
+     * locks held by another thread and always commit to SDMC before exit. */
+    int fd = log_file ? fileno(log_file) : -1;
+
+    if (fd >= 0) {
+        char buf[160];
+        const char *kind = fault_kind(info->type);
+
+        fault_write_str(fd, "sa1: ");
+        fault_write_str(fd, kind);
+        memcpy(buf, " at pc 00000000, address 00000000, lr 00000000, sp 00000000\n", 60);
+        fault_hex(buf + 7, regs->pc);
+        fault_hex(buf + 25, info->far);
+        fault_hex(buf + 38, regs->lr);
+        fault_hex(buf + 51, regs->sp);
+        (void)write(fd, buf, 60);
+        for (int i = 0; i < 13; i++) {
+            char rbuf[20];
+            int p = 0;
+
+            rbuf[p++] = ' ';
+            rbuf[p++] = ' ';
+            rbuf[p++] = 'r';
+            if (i >= 10) {
+                rbuf[p++] = '1';
+                rbuf[p++] = (char)('0' + (i - 10));
+            } else {
+                rbuf[p++] = (char)('0' + i);
+            }
+            rbuf[p++] = ' ';
+            fault_hex(rbuf + p, regs->r[i]);
+            p += 8;
+            rbuf[p++] = '\n';
+            (void)write(fd, rbuf, (size_t)p);
+        }
+        fsync(fd);
     }
-    native_report("stopped");
-    fflush(NULL);
     svcExitProcess();
 }
 
@@ -495,6 +552,51 @@ static void catch_faults(void)
 
     threadOnException(fault, stack + sizeof stack,
                       WRITE_DATA_TO_HANDLER_STACK);
+}
+
+void sa3ds_catch_thread_faults(void)
+{
+    static u8 draw_stack[FAULT_STACK_SIZE] __attribute__((aligned(8)));
+
+    threadOnException(fault, draw_stack + sizeof draw_stack,
+                      WRITE_DATA_TO_HANDLER_STACK);
+}
+
+/* Raw-POSIX zero-malloc diagnostic writer so OOM / abort / unexpected exits
+ * always leave an exact reason, caller LR, and heap stats in game.log. */
+void sa3ds_log_abort_note(const char *tag, uint32_t lr)
+{
+    int fd = log_file ? fileno(log_file) : -1;
+
+    if (fd < 0) {
+        return;
+    }
+    struct mallinfo m = mallinfo();
+    char line[128];
+    int p = 0;
+
+    fault_write_str(fd, tag ? tag : "sa3ds: abort");
+    memcpy(line + p, " lr=", 4); p += 4;
+    fault_hex(line + p, lr); p += 8;
+    memcpy(line + p, " heap=", 6); p += 6;
+    fault_hex(line + p, (uint32_t)m.uordblks); p += 8;
+    line[p++] = '/';
+    fault_hex(line + p, (uint32_t)m.arena); p += 8;
+    line[p++] = '/';
+    fault_hex(line + p, (uint32_t)envGetHeapSize()); p += 8;
+    memcpy(line + p, " linfree=", 9); p += 9;
+    fault_hex(line + p, (uint32_t)linearSpaceFree()); p += 8;
+    line[p++] = '\n';
+    (void)write(fd, line, (size_t)p);
+    fsync(fd);
+}
+
+static void on_unexpected_exit(void)
+{
+    if (!clean_exit) {
+        sa3ds_log_abort_note("sa3ds: unexpected exit",
+                             (uint32_t)(uintptr_t)__builtin_return_address(0));
+    }
 }
 
 /* a message on the bottom screen for a run that can't start, until START */
@@ -518,6 +620,7 @@ static void refuse(const char *words)
         gfxSwapBuffers();
         gspWaitForVBlank();
     }
+    romfsExit();
     gfxExit();
     exit(2);
 }
@@ -543,6 +646,11 @@ static void find_statics(void)
  * "stage N" and "act N" begin that act as the opening ends */
 static void read_settings(void)
 {
+    struct stat st, prev_st;
+    if (stat(ROOT "/settings.txt", &st) != 0 &&
+        stat(ROOT "/settings.txt.sa3ds-prev", &prev_st) == 0 && prev_st.st_size > 0) {
+        rename(ROOT "/settings.txt.sa3ds-prev", ROOT "/settings.txt");
+    }
     FILE *in = fopen(ROOT "/settings.txt", "r");
     char line[128], keys[96];
     int route = 0;
@@ -597,6 +705,10 @@ static void read_settings(void)
             extern int sa3ds_hud_bottom;
 
             sa3ds_hud_bottom = 1;
+        } else if (strncmp(line, "hud top", 7) == 0) {
+            extern int sa3ds_hud_bottom;
+
+            sa3ds_hud_bottom = 0;
         } else if (sscanf(line, "gardentab %d", &n) == 1) {
             extern void sa3ds_garden_tab(int tab);
 
@@ -672,6 +784,7 @@ int main(int argc, char **argv)
                (unsigned long)romfs,
                (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) >> 20));
     catch_faults();
+    atexit(on_unexpected_exit);
     native_log("sa3ds: fixed RAM %lu bytes, %08lx..%08lx and %08lx..%08lx",
                (unsigned long)((uintptr_t)__game_ram_low_end - (uintptr_t)__game_ram +
                                (uintptr_t)__game_ram_end - (uintptr_t)__game_ram_high_start),
@@ -766,8 +879,10 @@ u32 __ctru_linear_heap_size = 12U << 20;
 #define HEAP_KEPT (48U << 20)
 
 /* an Old 3DS's split of its 64 MB (__system_allocateHeaps) */
-/* 9 MB: the resident draws' corners take 3 MB of it (backend.cpp) */
-#define OLD_LINEAR (9U << 20)
+/* 7 MB: with VRAM-first static textures and 65536 resident corners (1.75 MB),
+ * 7 MB linear keeps ~0.9-1.0 MB free while reclaiming +2 MB straight to the
+ * Old 3DS main heap (25.27 MB -> 27.37 MB) to eliminate stage-load OOMs. */
+#define OLD_LINEAR (7U << 20)
 #define OLD_HEAP_LEAST (24U << 20)
 
 /* libctru's, which this takes the place of: the heap and the linear heap

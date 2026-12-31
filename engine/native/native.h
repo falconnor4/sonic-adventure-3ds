@@ -103,6 +103,7 @@ void native_settings_take(char *text, const char *path,
  * native_play_open sets. it sets what reads the live pad only in a window
  * without recorded pads. each is null until set */
 extern void (*native_picture_sink)(const uint8_t *records, size_t bytes);
+extern void (*native_picture_swap)(uint8_t **records, size_t *room, size_t bytes);
 extern void (*native_pace)(void);
 extern void (*native_pad_read)(void *pad);
 /* shake the live pad at strength, from 0 to 65535, for ms. the shaking falls

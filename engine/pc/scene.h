@@ -243,6 +243,9 @@ public:
     const float *resident_world(uint16_t index) const { return resident_worlds_[index].m; }
     /* its light in its own space, and its palette, as light.w */
     const float *resident_light(uint16_t index) const { return resident_worlds_[index].light; }
+    /* primary color RGBA and ramp parameters (-diffuse, ambient, is_ramp, 0) for BATCH_WHITE */
+    const float *resident_matclr(uint16_t index) const { return resident_worlds_[index].matclr; }
+    const float *resident_ramp(uint16_t index) const { return resident_worlds_[index].ramp; }
     /* the draws given resident, the corners uploaded and the draws that went
      * as placed corners as the area couldn't take them, since the last call */
     /* the resident entries held, and the bytes their batches and the bake's
@@ -341,7 +344,8 @@ private:
                          const sa_material *materials, const uint32_t *textures,
                          const sa_shade &shade, const float light[3],
                          bool &skip_ring);
-    uint16_t add_resident_world(const float m[12], const float light[3], uint8_t palette);
+    uint16_t add_resident_world(const float m[12], const float light[3], uint8_t palette,
+                                const float matclr[4] = nullptr, const float ramp[4] = nullptr);
     /* all a resident draw's corners read: its mesh, tint, materials,
      * textures and shade. its light and palettes go to the shader with each
      * draw, so light and palettes stay 0 */
@@ -364,6 +368,8 @@ private:
     struct ResidentWorld {
         float m[12];
         float light[4];
+        float matclr[4];
+        float ramp[4];
     };
     const ResidentHost *resident_host_ = nullptr;
     bool baking_ = false;

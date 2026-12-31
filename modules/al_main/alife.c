@@ -473,7 +473,6 @@ static void merchant_step(void)
     NJS_VECTOR speed = {0.0F, 0.25F, 0.0F};
     int item;
     if (!ready || !player) return;
-    merchant_draw();
     line = market_speech();
     if (line>0 && line<16) message_show_timed(lines[line]);
     entry = NULL;
@@ -546,6 +545,11 @@ static void alife_destroy(struct task *task)
 static void alife_draw(struct task *task)
 {
     njFogDisable();
+#ifdef SA3DS_MARKET
+    if (ready) {
+        merchant_draw();
+    }
+#endif
     dat_0cb1e8fc = 1;
 }
 

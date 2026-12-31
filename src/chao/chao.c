@@ -847,12 +847,23 @@ static void chao_lists_free(struct task *task)
     int garden;
 
     for (garden = 0; garden < GARDEN_COUNT; garden++) {
+#ifdef NONMATCHING
+        struct chao_node *next;
+
+        for (node = chao_get_list(garden); node != NULL; node = next) {
+            next = node->next;
+            heap_free(node);
+        }
+        garden_lists[garden] = NULL;
+        garden_counts[garden] = 0;
+#else
         /* @bug memory: the loop reads each node's next after freeing the
          * node: heap_free's JSR at 0x8c0275f0 takes the node, and MOV.L
          * @(8,R14),R14 at 0x8c0275f4 then reads its next */
         for (node = chao_get_list(garden); node != NULL; node = node->next) {
             heap_free(node);
         }
+#endif
     }
 }
 
